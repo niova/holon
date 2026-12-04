@@ -1,0 +1,262 @@
+# VD-04: verify cascade deletion of an unmounted VDEV with an applied snapshot.
+- import_playbook: tidb_snapshot_setup.yml
+
+- name: "tidb_vdev_delete_with_snapshot.yml"
+  hosts: localhost
+  connection: local
+
+  vars:
+    recipe_name: "tidb_vdev_delete_with_snapshot"
+    api_base_url: "http://localhost:8081"
+    cp_username: "admin"
+    cp_password: "admin"
+    holon_repo: "{{ playbook_dir }}/.."
+    snapshot_test_script: >-
+      {{ holon_repo }}/scripts/vdev-delete-with-snapshot.sh
+    snapshot_test_helpers: >-
+      {{ holon_repo }}/scripts/snapshot_helper.sh
+    niova_snapshot_bin: >-
+      {{
+        (lookup('env', 'NIOVA_BIN_PATH') ~ '/bin/niova/niova-snapshot')
+        if lookup('env', 'NIOVA_BIN_PATH')
+        else 'niova-snapshot'
+      }}
+    niova_block_repo: >-
+      {{
+        lookup('env', 'NIOVA_BLOCK_REPO')
+        | default(playbook_dir ~ '/../..', true)
+      }}
+    niova_ublk_bin: >-
+      {{
+        (lookup('env', 'NIOVA_BIN_PATH') ~ '/bin/niova-ublk')
+        if lookup('env', 'NIOVA_BIN_PATH')
+        else 'niova-ublk'
+      }}
+    gossip_path: >-
+      {{ lookup('env', 'NIOVA_WORKSPACE') }}/mdsvc-tidb/configs/gossipNodes
+
+  tasks:
+    - block:
+        - name: "{{ recipe_name }}: Prepare test variables."
+          ansible.builtin.set_fact:
+            snapshot_name: "snapshot-vd04-{{ lookup('pipe', 'date +%s%N') }}"
+            snapshot_test_logdir: "{{ ClusterParams.base_dir }}/{{ ClusterParams.raft_uuid }}/vdev-delete-with-snapshot"
+
+        - name: "{{ recipe_name }}: Write and verify A; create and verify S1."
+          ansible.builtin.command:
+            argv: [bash, "{{ snapshot_test_script }}"]
+          environment:
+            VDEV_UUID: "{{ snapshot_vdev_uuid }}"
+            LIVE_DEVICE: "{{ snapshot_live_device }}"
+            SNAPSHOT_NAME: "{{ snapshot_name }}"
+            NIOVA_SNAPSHOT: "{{ niova_snapshot_bin }}"
+            NIOVA_UBLK: "{{ niova_ublk_bin }}"
+            SNAPSHOT_TEST_HELPERS: "{{ snapshot_test_helpers }}"
+            MDSVC_API_URL: "{{ api_base_url }}"
+            INTEGRATION_ADMIN_USERNAME: "{{ cp_username }}"
+            INTEGRATION_ADMIN_PASSWORD: "{{ cp_password }}"
+            TEST_LOGDIR: "{{ snapshot_test_logdir }}"
+            # Environment required by the RO snapshot niova-ublk
+            # launched by the shell test.
+            NIOVA_GOSSIP_PATH: "{{ gossip_path }}"
+            NIOVA_GOSSIP_KEY: "dummy"
+            NIOVA_BLOCK_CP_AUTH_USERNAME: "{{ cp_username }}"
+            NIOVA_BLOCK_CP_AUTH_SECRET: "{{ cp_password }}"
+            NIOVA_BLOCK_MDSVC_GET_CHUNKS_LIMIT: "256"
+            NIOVA_BLOCK_PROXY_TAG: "mdsvc-tidb"
+            NIOVA_BLOCK_UBLK_UNIFIED: "0"
+          register: prepare_result
+
+        - name: "{{ recipe_name }}: Verify preparation succeeded."
+          ansible.builtin.assert:
+            that:
+              - "'PASS: VD-04 snapshot preparation' in prepare_result.stdout"
+
+        - name: "{{ recipe_name }}: Stop live RW ublk."
+          ansible.builtin.set_fact:
+            live_stop_result: "{{ lookup('nisd_handler', 'stop_ublk', {'process_key': snapshot_vdev_uuid, 'timeout': 30}) }}"
+
+        - name: "{{ recipe_name }}: Wait for live device removal."
+          ansible.builtin.stat:
+            path: "{{ snapshot_live_device }}"
+          register: live_stat
+          until: not live_stat.stat.exists
+          retries: 30
+          delay: 1
+
+        - name: "{{ recipe_name }}: Refresh CP login."
+          ansible.builtin.set_fact:
+            vd04_login: "{{ lookup('tidb_api', 'login', base_url=api_base_url, username=cp_username, password=cp_password) }}"
+          no_log: true
+
+        - name: "{{ recipe_name }}: Wait for CP unmount."
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/api/vdev?id={{ snapshot_vdev_uuid }}"
+            headers:
+              Authorization: "Bearer {{ vd04_login.access_token }}"
+            return_content: true
+          register: vdev_before
+          until: >-
+            vdev_before.json.status == 0 and
+            vdev_before.json.payload.id == snapshot_vdev_uuid and
+            vdev_before.json.payload.active_mounts is defined and
+            (vdev_before.json.payload.active_mounts | default([], true) | length == 0)
+          retries: 30
+          delay: 1
+
+        - name: "{{ recipe_name }}: Verify S1 still exists before VDEV deletion."
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/api/snapshot?vdev_id={{ snapshot_vdev_uuid }}&name={{ snapshot_name }}"
+            headers:
+              Authorization: "Bearer {{ vd04_login.access_token }}"
+            return_content: true
+          register: snapshot_before
+
+        - name: "{{ recipe_name }}: Verify applied snapshot identity."
+          ansible.builtin.assert:
+            that:
+              - snapshot_before.json.status == 0
+              - snapshot_before.json.payload.state == 'applied'
+              - snapshot_before.json.payload.vdev_id == snapshot_vdev_uuid
+              - snapshot_before.json.payload.snapshot_name == snapshot_name
+              - snapshot_before.json.payload.snapshot_id | int > 0
+
+        - name: "{{ recipe_name }}: Record chunk placements."
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/api/chunks?vdev_id={{ snapshot_vdev_uuid }}&limit=10000"
+            headers:
+              Authorization: "Bearer {{ vd04_login.access_token }}"
+            return_content: true
+          register: chunks_before
+
+        - name: "{{ recipe_name }}: Verify complete placement baseline."
+          ansible.builtin.assert:
+            that:
+              - chunks_before.json.status == 0
+              - not chunks_before.json.payload.has_more
+              - chunks_before.json.payload.chunks | length > 0
+              - chunks_before.json.payload.chunks | length == vdev_before.json.payload.chunk_cnt | int
+
+        - name: "{{ recipe_name }}: Verify single-NISD placement for each chunk."
+          ansible.builtin.assert:
+            that:
+              - item.nisd_ids == [snapshot_nisd_uuid]
+          loop: "{{ chunks_before.json.payload.chunks }}"
+
+        - name: "{{ recipe_name }}: Record NISD capacity."
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/api/resource?type=nisd"
+            headers:
+              Authorization: "Bearer {{ vd04_login.access_token }}"
+            return_content: true
+          register: capacity_before
+
+        - name: "{{ recipe_name }}: Verify resource response."
+          ansible.builtin.assert:
+            that:
+              - capacity_before.json.status == 0
+              - capacity_before.json.payload.resources | selectattr('id', 'equalto', snapshot_nisd_uuid) | list | length == 1
+
+        - name: "{{ recipe_name }}: Calculate expected restored capacity."
+          ansible.builtin.set_fact:
+            expected_available: >-
+              {{ (capacity_before.json.payload.resources | selectattr('id', 'equalto', snapshot_nisd_uuid) | map(attribute='available_size') | first | int)
+                 + (chunks_before.json.payload.chunks | length * 8589934592) }}
+
+        - name: "{{ recipe_name }}: Delete VDEV with S1 still present."
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/api/vdev/{{ snapshot_vdev_uuid }}"
+            method: DELETE
+            headers:
+              Authorization: "Bearer {{ vd04_login.access_token }}"
+            return_content: true
+          register: delete_result
+
+        - name: "{{ recipe_name }}: Assert deletion accepted."
+          ansible.builtin.assert:
+            that:
+              - delete_result.json.status == 0
+            fail_msg: "Cascade deletion not accepted: {{ delete_result.json }}"
+
+        - name: "{{ recipe_name }}: Wait for logical VDEV deletion."
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/api/vdev?id={{ snapshot_vdev_uuid }}"
+            headers:
+              Authorization: "Bearer {{ vd04_login.access_token }}"
+            return_content: true
+          register: vdev_after
+          until: vdev_after.json.status == 300
+          retries: 60
+          delay: 2
+
+        - name: "{{ recipe_name }}: Wait for snapshot lookup to report not found."
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/api/snapshot?vdev_id={{ snapshot_vdev_uuid }}&name={{ snapshot_name }}"
+            headers:
+              Authorization: "Bearer {{ vd04_login.access_token }}"
+            return_content: true
+          register: snapshot_after
+          until: snapshot_after.json.status == 300
+          retries: 60
+          delay: 2
+
+        - name: "{{ recipe_name }}: Wait for exact CP capacity restoration."
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/api/resource?type=nisd"
+            headers:
+              Authorization: "Bearer {{ vd04_login.access_token }}"
+            return_content: true
+          register: capacity_after
+          until: >-
+            capacity_after.json.status == 0 and
+            (capacity_after.json.payload.resources | selectattr('id', 'equalto', snapshot_nisd_uuid) | map(attribute='available_size') | list) == [expected_available | int]
+          retries: 60
+          delay: 2
+
+        - name: "{{ recipe_name }}: Check chunk lookup after deletion."
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/api/chunks?vdev_id={{ snapshot_vdev_uuid }}&limit=10000"
+            headers:
+              Authorization: "Bearer {{ vd04_login.access_token }}"
+            return_content: true
+          register: chunks_after
+
+        - name: "{{ recipe_name }}: Verify missing VDEV chunk lookup."
+          ansible.builtin.assert:
+            that:
+              - chunks_after.json.status == 300
+
+        - name: "{{ recipe_name }}: Verify deleted snapshot cannot be mounted."
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/api/vdev/mount"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ vd04_login.access_token }}"
+            body_format: json
+            body:
+              vdev_id: "{{ snapshot_vdev_uuid }}"
+              read_only: 1
+              snapshot_name: "{{ snapshot_name }}"
+            return_content: true
+          register: mount_after
+
+        - name: "{{ recipe_name }}: Assert snapshot mount rejected as not found."
+          ansible.builtin.assert:
+            that:
+              - mount_after.json.status == 300
+
+        - name: "{{ recipe_name }}: Report CP checks."
+          ansible.builtin.debug:
+            msg: "VD-04 CP checks PASSED; physical NISD cleanup and orphan rows require independent verification."
+
+      always:
+        - name: "{{ recipe_name }}: Stop tracked RW ublk if necessary."
+          ansible.builtin.set_fact:
+            teardown_ublk: "{{ lookup('nisd_handler', 'stop_ublk', {'process_key': snapshot_vdev_uuid, 'timeout': 30}) }}"
+          when: snapshot_vdev_uuid is defined and live_stop_result is not defined
+          ignore_errors: true
+
+        - name: "{{ recipe_name }}: Stop mdsvc-api and TiDB stack."
+          ansible.builtin.set_fact:
+            teardown_status: "{{ lookup('tidb_setup', 'docker_teardown') }}"
+          ignore_errors: true
