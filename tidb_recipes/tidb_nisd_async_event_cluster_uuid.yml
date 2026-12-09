@@ -380,25 +380,38 @@
         url: '{{ api_base_url }}/api/heartbeat'
         method: POST
         headers:
-          Authorization: Service {{ nisd_secret }}
+          Authorization: "Service {{ nisd_secret }}"
         body_format: json
-        body:
-          EntityID: '{{ nisd_uuid }}'
-          TenantUUID: '{{ non_default_cluster_uuid }}'
-          AckEventSerialNo: '{{ final_event_sno | int }}'
-          EventLimit: '{{ heartbeat_event_limit | int }}'
-        status_code: 200
+        body: >-
+          {{
+            {
+              'EntityID': nisd_uuid,
+              'TenantUUID': non_default_cluster_uuid,
+              'AckEventSerialNo': final_event_sno | int,
+              'EventLimit': heartbeat_event_limit | int
+            }
+          }}
+        status_code: [200, 400, 401, 403, 500]
         return_content: true
         timeout: 10
       register: ack_heartbeat
+      failed_when: false
       no_log: true
+
+    - name: '{{ recipe_name }}: Report final heartbeat response.'
+      ansible.builtin.debug:
+        msg:
+          http_status: "{{ ack_heartbeat.status | default('unknown') }}"
+          application_status: "{{ (ack_heartbeat.json | default({})).status | default('unknown') }}"
+          error: "{{ (ack_heartbeat.json | default({})).error | default('unknown') }}"
 
     - name: '{{ recipe_name }}: Require a successful heartbeat with no pending events.'
       ansible.builtin.assert:
         that:
-        - ack_heartbeat.json.status == 0
-        - ack_heartbeat.json.payload.events == []
-        fail_msg: CP did not accept the observed serial or returned unexpected pending work.
+          - ack_heartbeat.status | int == 200
+          - ack_heartbeat.json.status | int == 0
+          - ack_heartbeat.json.payload.events == []
+        fail_msg: "CP did not accept the acknowledged event serial or returned pending events."
 
     - name: '{{ recipe_name }}: Report the verified scope.'
       ansible.builtin.debug:
