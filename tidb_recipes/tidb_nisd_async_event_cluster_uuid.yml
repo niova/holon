@@ -257,11 +257,15 @@
         headers:
           Authorization: Service {{ nisd_secret }}
         body_format: json
-        body:
-          EntityID: '{{ nisd_uuid }}'
-          TenantUUID: '{{ non_default_cluster_uuid }}'
-          AckEventSerialNo: 0
-          EventLimit: '{{ heartbeat_event_limit | int }}'
+        body: >-
+          {{
+            {
+              'EntityID': nisd_uuid,
+              'TenantUUID': non_default_cluster_uuid,
+              'AckEventSerialNo': 0,
+              'EventLimit': heartbeat_event_limit | int
+            }
+          }}
         status_code: 200
         return_content: true
         timeout: 10
@@ -269,8 +273,24 @@
       no_log: true
       retries: 180
       delay: 2
-      until: deletion_heartbeat.json.status == 0 and (deletion_heartbeat.json.payload.events | selectattr('Action',
-        'equalto', async_event_action | int) | selectattr('Params.vdev_id', 'equalto', vdev_uuid) | list | length) > 0
+      until: >-
+        deletion_heartbeat.status == 200 and
+        deletion_heartbeat.json.status == 0 and
+        (
+          deletion_heartbeat.json.payload.events | length
+        ) > 0
+
+    - name: '{{ recipe_name }}: Show generated event details.'
+      ansible.builtin.debug:
+        msg:
+          event_count: "{{ deletion_heartbeat.json.payload.events | length }}"
+          actions: >-
+            {{
+              deletion_heartbeat.json.payload.events
+              | map(attribute='Action')
+              | list
+            }}
+          expected_action: "{{ async_event_action }}"
 
     - name: '{{ recipe_name }}: Require exactly the expected single-NISD deletion event.'
       ansible.builtin.assert:
