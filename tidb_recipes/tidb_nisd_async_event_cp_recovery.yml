@@ -23,7 +23,7 @@
     ncp_event_sno_key: /ncp_event/event_sno
     async_event_action: 1
     vdev_size_bytes: 8589934592
-    nisd_device_path: "{{ run_dir }}/nisd-async-event-cp-recovery.device"
+    nisd_device_path: "nisd-async-event-cp-recovery.device"
     async_event_timeout_retries: 90
     async_event_poll_delay: 1
     heartbeat_event_limit: 100
@@ -324,8 +324,7 @@
           retries: 180
           delay: 2
           until: deletion_heartbeat.json.status == 0 and (deletion_heartbeat.json.payload.events | selectattr('Action',
-            'equalto', async_event_action | int) | selectattr('Params.vdev_id', 'equalto', vdev_uuid) | list | length)
-            > 0
+            'equalto', async_event_action | int) | selectattr('Params.vdev_id', 'equalto', vdev_uuid) | list | length) > 0
 
         - name: "{{ recipe_name }}: Require exactly the expected single-NISD deletion event."
           ansible.builtin.assert:
