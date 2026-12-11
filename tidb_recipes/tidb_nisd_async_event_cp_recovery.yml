@@ -187,23 +187,34 @@
             headers:
               Authorization: "Bearer {{ login_result.access_token }}"
             body_format: json
-            body:
-              size_bytes: "{{ vdev_size_bytes | int }}"
-              data_blk_cnt: 1
-              parity_blk_cnt: 0
-              redundancy: 0
-            status_code: 200
+            body: >-
+              {{
+                {
+                  'size_bytes': vdev_size_bytes | int,
+                  'data_blk_cnt': 1,
+                  'parity_blk_cnt': 0,
+                  'redundancy': 0
+                }
+              }}
+            status_code: [200, 400]
             return_content: true
             timeout: 30
           register: vdev_result
           no_log: true
 
+        - name: "{{ recipe_name }}: Report VDEV creation result."
+          ansible.builtin.debug:
+            msg:
+              http_status: "{{ vdev_result.status | default('unknown') }}"
+              application_status: "{{ (vdev_result.json | default({})).status | default('unknown') }}"
+              error: "{{ (vdev_result.json | default({})).error | default('unknown') }}"
+
         - name: "{{ recipe_name }}: Require successful VDEV creation."
           ansible.builtin.assert:
             that:
-              - vdev_result.json.status == 0
-              - vdev_result.json.payload.chunk_cnt == 1
-            fail_msg: "VDEV creation failed: {{ vdev_result }}"
+              - vdev_result.status | int == 200
+              - vdev_result.json.status | int == 0
+              - vdev_result.json.payload.chunk_cnt | int == 1
 
         - name: "{{ recipe_name }}: Save the created VDEV identity."
           ansible.builtin.set_fact:
