@@ -1,0 +1,707 @@
+# SNAP-13: Reject snapshot creation on an empty VDEV.
+#
+# Verify that snapshot creation on an unwritten VDEV
+# fails gracefully and subsequent snapshot creation
+# succeeds after writing data.
+
+- import_playbook: tidb_snapshot_setup.yml
+  vars:
+    snapshot_enable_cp_event_handler: 1
+
+- name: "tidb_snapshot_empty_vdev.yml"
+  hosts: localhost
+  connection: local
+
+  vars:
+    recipe_name: "tidb_snapshot_empty_vdev"
+
+    api_base_url: "http://localhost:8081"
+    cp_username: "admin"
+    cp_password: "admin"
+
+    holon_repo: "{{ playbook_dir }}/.."
+
+    snapshot_test_script: >-
+      {{ holon_repo }}/scripts/snapshot-empty-vdev.sh
+
+    snapshot_test_helpers: >-
+      {{ holon_repo }}/scripts/snapshot_helper.sh
+
+    niova_snapshot_bin: >-
+      {{
+        (lookup('env', 'NIOVA_BIN_PATH') ~ '/bin/niova/niova-snapshot')
+        if lookup('env', 'NIOVA_BIN_PATH')
+        else 'niova-snapshot'
+      }}
+
+    niova_ublk_bin: >-
+      {{
+        (lookup('env', 'NIOVA_BIN_PATH') ~ '/bin/niova-ublk')
+        if lookup('env', 'NIOVA_BIN_PATH')
+        else 'niova-ublk'
+      }}
+
+    gossip_path: >-
+      {{ lookup('env', 'NIOVA_WORKSPACE') }}/mdsvc-tidb/configs/gossipNodes
+
+    snapshot_s1_name: "empty-vdev-s1"
+    snapshot_s2_name: "empty-vdev-s2"
+
+    snapshot_timeout: 30
+    empty_create_timeout: 60
+    snapshot_io_timeout: 60
+
+    lookout_uuid: ""
+    ncp_event_ping_key: "/ncp_event/ping_enabled"
+
+    snapshot_cli_env:
+      NIOVA_GOSSIP_PATH: "{{ gossip_path }}"
+      NIOVA_GOSSIP_KEY: "dummy"
+
+      NIOVA_BLOCK_CP_AUTH_USERNAME: "{{ cp_username }}"
+      NIOVA_BLOCK_CP_AUTH_SECRET: "{{ cp_password }}"
+
+      NIOVA_BLOCK_MDSVC_GET_CHUNKS_LIMIT: "256"
+      NIOVA_BLOCK_PROXY_TAG: "mdsvc-tidb"
+      NIOVA_BLOCK_UBLK_UNIFIED: "0"
+
+  tasks:
+    - block:
+
+        # ----------------------------------------------------
+        # 1. Prepare snapshot test environment.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Build test log directory."
+          ansible.builtin.set_fact:
+            snapshot_test_logdir: >-
+              {{ ClusterParams.base_dir }}/{{ ClusterParams.raft_uuid }}/snapshot-empty-vdev
+
+        - name: "{{ recipe_name }}: Verify snapshot test script exists."
+          ansible.builtin.stat:
+            path: "{{ snapshot_test_script }}"
+          register: snapshot_script_stat
+
+        - name: "{{ recipe_name }}: Verify snapshot helper exists."
+          ansible.builtin.stat:
+            path: "{{ snapshot_test_helpers }}"
+          register: snapshot_helper_stat
+
+        - name: "{{ recipe_name }}: Assert snapshot test files exist."
+          ansible.builtin.assert:
+            that:
+              - snapshot_script_stat.stat.exists
+              - snapshot_helper_stat.stat.exists
+
+            fail_msg: >-
+              Snapshot test script or helper is missing.
+
+        - name: "{{ recipe_name }}: Verify niova-snapshot exists."
+          ansible.builtin.stat:
+            path: "{{ niova_snapshot_bin }}"
+          register: snapshot_cli_stat
+          when: "'/' in niova_snapshot_bin"
+
+        - name: "{{ recipe_name }}: Assert snapshot CLI is executable."
+          ansible.builtin.assert:
+            that:
+              - snapshot_cli_stat.stat.exists
+              - snapshot_cli_stat.stat.executable
+
+            fail_msg: >-
+              niova-snapshot not found or not executable:
+              {{ niova_snapshot_bin }}
+
+          when: "'/' in niova_snapshot_bin"
+
+        # ----------------------------------------------------
+        # 2. Verify common snapshot setup results.
+        #
+        # The setup must provide a freshly created VDEV.
+        # Do not issue any writes to the live device here.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Verify snapshot setup."
+          ansible.builtin.assert:
+            that:
+              - snapshot_login_result is defined
+              - snapshot_login_result.access_token is defined
+              - snapshot_login_result.access_token | length > 0
+
+              - snapshot_vdev_uuid is defined
+              - snapshot_vdev_uuid | length > 0
+
+              - snapshot_nisd_uuid is defined
+              - snapshot_nisd_uuid | length > 0
+
+              - snapshot_live_device is defined
+              - snapshot_live_device | length > 0
+
+            fail_msg: >-
+              Snapshot setup did not provide the required values.
+
+        - name: "{{ recipe_name }}: Verify fresh live block device."
+          ansible.builtin.stat:
+            path: "{{ snapshot_live_device }}"
+          register: live_device_stat
+
+        - name: "{{ recipe_name }}: Assert live block device exists."
+          ansible.builtin.assert:
+            that:
+              - live_device_stat.stat.exists
+              - live_device_stat.stat.isblk | default(false)
+
+            fail_msg: >-
+              Live ublk device is not available:
+              {{ snapshot_live_device }}
+
+        # ----------------------------------------------------
+        # 3. Wait for the NISD event handler.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Wait for async-event ping."
+          vars:
+            stage: "wait_for_async_event_ping"
+
+            ping_state: >-
+              {{
+                lookup(
+                  'niova_ctlrequest',
+                  'lookup',
+                  snapshot_nisd_uuid,
+                  ncp_event_ping_key,
+                  'nisd',
+                  lookout_uuid
+                )
+              }}
+
+          ansible.builtin.debug:
+            msg: "NCP event ping state: {{ ping_state }}"
+
+          register: ping_enabled_result
+
+          retries: 45
+          delay: 1
+
+          until: >-
+            (
+              lookup(
+                'niova_ctlrequest',
+                'lookup',
+                snapshot_nisd_uuid,
+                ncp_event_ping_key,
+                'nisd',
+                lookout_uuid
+              )['/ncp_event/ping_enabled']
+              | string | lower
+            ) in ['1', 'true']
+
+        # ----------------------------------------------------
+        # 4. Refresh the CP access token.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Login to Control Plane."
+          ansible.builtin.set_fact:
+            snapshot_login_result: >-
+              {{
+                lookup(
+                  'tidb_api',
+                  'login',
+                  base_url=api_base_url,
+                  username=cp_username,
+                  password=cp_password
+                )
+              }}
+          no_log: true
+
+        # ----------------------------------------------------
+        # 5. Verify the initial CP snapshot list is empty.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Retrieve initial CP snapshot list."
+          ansible.builtin.uri:
+            url: >-
+              {{ api_base_url }}/api/snapshot/list?vdev_id={{ snapshot_vdev_uuid }}
+
+            method: GET
+
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+
+            status_code: 200
+            return_content: true
+
+          register: initial_snapshot_list
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify initial snapshot list is empty."
+          ansible.builtin.assert:
+            that:
+              - initial_snapshot_list.status == 200
+              - initial_snapshot_list.json.status == 0
+
+              - initial_snapshot_list.json.payload is defined
+
+              - >-
+                initial_snapshot_list.json.payload.vdev_id
+                == snapshot_vdev_uuid
+
+              - >-
+                initial_snapshot_list.json.payload.snapshots
+                is defined
+
+              - >-
+                initial_snapshot_list.json.payload.snapshots
+                | type_debug == 'list'
+
+              - >-
+                initial_snapshot_list.json.payload.snapshots
+                | length == 0
+
+            fail_msg: >-
+              Expected a fresh VDEV with no snapshots.
+              Response: {{ initial_snapshot_list.json }}
+
+        # ----------------------------------------------------
+        # 6. Run empty VDEV snapshot test.
+        #
+        # The shell script verifies:
+        #
+        #   - S1 creation on an unwritten VDEV fails.
+        #   - Snapshot utility does not crash or time out.
+        #   - CP does not record S1 as applied.
+        #   - Original RW client remains alive.
+        #   - Read and write operations continue to work.
+        #   - S2 creation after writing data succeeds.
+        #   - S2 is applied and contains pattern A.
+        #   - Live VDEV remains unchanged.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Run empty VDEV snapshot test."
+          ansible.builtin.command:
+            argv:
+              - bash
+              - "{{ snapshot_test_script }}"
+
+          environment: >-
+            {{
+              snapshot_cli_env | combine({
+                'VDEV_UUID': snapshot_vdev_uuid,
+                'LIVE_DEVICE': snapshot_live_device,
+
+                'SNAPSHOT_S1': snapshot_s1_name,
+                'SNAPSHOT_S2': snapshot_s2_name,
+
+                'NIOVA_SNAPSHOT': niova_snapshot_bin,
+                'NIOVA_UBLK': niova_ublk_bin,
+
+                'SNAPSHOT_TEST_HELPERS': snapshot_test_helpers,
+
+                'MDSVC_API_URL': api_base_url,
+                'INTEGRATION_ADMIN_USERNAME': cp_username,
+                'INTEGRATION_ADMIN_PASSWORD': cp_password,
+
+                'TEST_LOGDIR': snapshot_test_logdir,
+
+                'SNAPSHOT_TIMEOUT': snapshot_timeout | string,
+                'EMPTY_CREATE_TIMEOUT': empty_create_timeout | string,
+                'IO_TIMEOUT': snapshot_io_timeout | string
+              })
+            }}
+
+          register: snapshot_test_result
+
+          failed_when: false
+
+        - name: "{{ recipe_name }}: Print snapshot test output."
+          ansible.builtin.debug:
+            var: snapshot_test_result.stdout_lines
+
+        - name: "{{ recipe_name }}: Print snapshot test errors."
+          ansible.builtin.debug:
+            var: snapshot_test_result.stderr_lines
+          when: snapshot_test_result.rc != 0
+
+        - name: "{{ recipe_name }}: Assert empty VDEV test succeeded."
+          ansible.builtin.assert:
+            that:
+              - snapshot_test_result.rc == 0
+
+              - >-
+                'PASS: empty VDEV snapshot test'
+                in snapshot_test_result.stdout
+
+            fail_msg: >-
+              Empty VDEV snapshot test failed.
+              Logs: {{ snapshot_test_logdir }}
+
+        # ----------------------------------------------------
+        # 7. Retrieve negative test results and S2 ID.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Read snapshot test results."
+          ansible.builtin.set_fact:
+            snapshot_s1_create_rc: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/s1-create-rc.txt'
+                ) | trim | int
+              }}
+
+            snapshot_s1_final_state: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/s1-final-state.txt'
+                ) | trim
+              }}
+
+            snapshot_s2_id: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/s2-id.txt'
+                ) | trim | int
+              }}
+
+        - name: "{{ recipe_name }}: Verify negative snapshot results."
+          ansible.builtin.assert:
+            that:
+              - snapshot_s1_create_rc | int > 0
+              - snapshot_s1_create_rc | int < 124
+
+              - >-
+                snapshot_s1_final_state in
+                ['not-found', 'failed', 'abandoned']
+
+              - snapshot_s2_id | int > 0
+
+            fail_msg: >-
+              Unexpected empty VDEV snapshot test results.
+
+              S1 CLI return code: {{ snapshot_s1_create_rc }}
+              S1 CP state: {{ snapshot_s1_final_state }}
+              S2 ID: {{ snapshot_s2_id }}
+
+        # ----------------------------------------------------
+        # 8. Independently verify original RW client identity.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Read original RW client identity."
+          ansible.builtin.set_fact:
+            live_client_before: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/live-client-before.json'
+                ) | from_json
+              }}
+
+            live_client_after: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/live-client-after.json'
+                ) | from_json
+              }}
+
+        - name: "{{ recipe_name }}: Verify RW client was not restarted."
+          ansible.builtin.assert:
+            that:
+              - live_client_before.pid | int > 0
+
+              - >-
+                live_client_before.pid
+                == live_client_after.pid
+
+              - >-
+                live_client_before.start_time
+                == live_client_after.start_time
+
+            fail_msg: >-
+              Original RW client identity changed after
+              the failed snapshot operation.
+
+              Before: {{ live_client_before }}
+              After: {{ live_client_after }}
+
+            success_msg: >-
+              Original live RW client remained running
+              throughout the test.
+
+        # ----------------------------------------------------
+        # 9. Refresh CP authentication.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Refresh CP access token."
+          ansible.builtin.set_fact:
+            snapshot_login_result: >-
+              {{
+                lookup(
+                  'tidb_api',
+                  'login',
+                  base_url=api_base_url,
+                  username=cp_username,
+                  password=cp_password
+                )
+              }}
+          no_log: true
+
+        # ----------------------------------------------------
+        # 10. Retrieve final CP snapshot list.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Retrieve final CP snapshot list."
+          ansible.builtin.uri:
+            url: >-
+              {{ api_base_url }}/api/snapshot/list?vdev_id={{ snapshot_vdev_uuid }}
+            method: GET
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+            status_code: 200
+            return_content: true
+          register: final_snapshot_list
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify final snapshot list response."
+          ansible.builtin.assert:
+            that:
+              - final_snapshot_list.status == 200
+              - final_snapshot_list.json.status == 0
+              - final_snapshot_list.json.payload is defined
+              - >-
+                final_snapshot_list.json.payload.vdev_id
+                == snapshot_vdev_uuid
+              - >-
+                final_snapshot_list.json.payload.snapshots
+                is defined
+              - >-
+                final_snapshot_list.json.payload.snapshots
+                | type_debug == 'list'
+            fail_msg: >-
+              Invalid final CP snapshot list response.
+              Response: {{ final_snapshot_list.json }}
+
+        - name: "{{ recipe_name }}: Extract final snapshot records."
+          ansible.builtin.set_fact:
+            final_s1_records: >-
+              {{
+                final_snapshot_list.json.payload.snapshots
+                | selectattr(
+                    'snapshot_name',
+                    'equalto',
+                    snapshot_s1_name
+                  )
+                | list
+              }}
+            final_s2_records: >-
+              {{
+                final_snapshot_list.json.payload.snapshots
+                | selectattr(
+                    'snapshot_name',
+                    'equalto',
+                    snapshot_s2_name
+                  )
+                | list
+              }}
+            final_applied_snapshots: >-
+              {{
+                final_snapshot_list.json.payload.snapshots
+                | selectattr('state', 'equalto', 'applied')
+                | list
+              }}
+
+        # ----------------------------------------------------
+        # 11. Verify rejected S1 is not applied.
+        #
+        # CP may retain a failed or abandoned record.
+        # Therefore, do not require the entire S1 record
+        # to be absent.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Verify S1 was rejected."
+          ansible.builtin.assert:
+            that:
+              - final_s1_records | length <= 1
+              - >-
+                (
+                  final_s1_records
+                  | map(attribute='state')
+                  | list
+                  | difference(['failed', 'abandoned'])
+                  | length
+                ) == 0
+            fail_msg: >-
+              Empty VDEV snapshot S1 is in an unexpected state.
+              Records: {{ final_s1_records }}
+            success_msg: >-
+              S1 was not recorded as an applied snapshot.
+
+        # ----------------------------------------------------
+        # 12. Verify S2 is the only applied snapshot.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Verify successful snapshot S2."
+          ansible.builtin.assert:
+            that:
+              - final_s2_records | length == 1
+              - final_s2_records[0].state == "applied"
+              - >-
+                final_s2_records[0].snapshot_id
+                | int == snapshot_s2_id | int
+              - >-
+                final_s2_records[0].vdev_id
+                == snapshot_vdev_uuid
+              - >-
+                final_s2_records[0].snapshot_name
+                == snapshot_s2_name
+              - final_applied_snapshots | length == 1
+              - >-
+                final_applied_snapshots[0].snapshot_name
+                == snapshot_s2_name
+            fail_msg: >-
+              Snapshot creation did not recover successfully
+              after the empty VDEV snapshot failure.
+
+              S2 records: {{ final_s2_records }}
+              Applied snapshots: {{ final_applied_snapshots }}
+
+        # ----------------------------------------------------
+        # 13. Independently lookup S2 through tidb_api.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Lookup successful S2 snapshot."
+          ansible.builtin.set_fact:
+            snapshot_s2_info: >-
+              {{
+                lookup(
+                  'tidb_api',
+                  'get_snapshot',
+                  base_url=api_base_url,
+                  token=snapshot_login_result.access_token,
+                  params={
+                    'vdev_id': snapshot_vdev_uuid,
+                    'name': snapshot_s2_name
+                  }
+                )
+              }}
+
+        - name: "{{ recipe_name }}: Verify S2 snapshot state and ID."
+          ansible.builtin.assert:
+            that:
+              - snapshot_s2_info.status_code | int == 200
+              - snapshot_s2_info.state == "applied"
+
+              - >-
+                snapshot_s2_info.snapshot_id
+                | int == snapshot_s2_id | int
+
+              - snapshot_s2_info.vdev_id == snapshot_vdev_uuid
+              - snapshot_s2_info.snapshot_name == snapshot_s2_name
+
+            fail_msg: >-
+              Successful snapshot S2 validation failed.
+              Response: {{ snapshot_s2_info }}
+
+        # ----------------------------------------------------
+        # 14. Verify live device still exists.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Verify final live block device."
+          ansible.builtin.stat:
+            path: "{{ snapshot_live_device }}"
+          register: final_live_device
+
+        - name: "{{ recipe_name }}: Assert live device remains available."
+          ansible.builtin.assert:
+            that:
+              - final_live_device.stat.exists
+              - final_live_device.stat.isblk | default(false)
+
+            fail_msg: >-
+              Live device disappeared during the
+              empty VDEV snapshot test.
+
+        # ----------------------------------------------------
+        # 15. Report successful test execution.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Report successful verification."
+          ansible.builtin.debug:
+            msg:
+              - "SNAP-13: Empty VDEV snapshot test PASSED"
+
+              - "vdev={{ snapshot_vdev_uuid }}"
+              - "live_device={{ snapshot_live_device }}"
+
+              - "rejected_snapshot={{ snapshot_s1_name }}"
+              - "rejected_snapshot_rc={{ snapshot_s1_create_rc }}"
+              - "rejected_snapshot_state={{ snapshot_s1_final_state }}"
+
+              - "original_client_pid={{ live_client_before.pid }}"
+              - "RW client remained healthy and was not restarted"
+
+              - "Live read after failure succeeded"
+              - "Live write after failure succeeded"
+
+              - "successful_snapshot={{ snapshot_s2_name }}"
+              - "successful_snapshot_id={{ snapshot_s2_id }}"
+              - "successful_snapshot_state={{ snapshot_s2_info.state }}"
+
+              - "Applied snapshot count=1"
+              - "S2 contains pattern A"
+              - "Live VDEV contains pattern A"
+
+              - "logs={{ snapshot_test_logdir }}"
+
+      always:
+
+        # ----------------------------------------------------
+        # Cleanup remaining test snapshots.
+        #
+        # S1 may not exist or may have a failed CP record.
+        # Cleanup is best-effort.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Delete remaining test snapshots."
+          ansible.builtin.command:
+            argv:
+              - sudo
+              - -E
+              - timeout
+              - --kill-after=5s
+              - 60s
+              - "{{ niova_snapshot_bin }}"
+              - --vdev
+              - "{{ snapshot_vdev_uuid | default('') }}"
+              - --op
+              - delete
+              - --snapshot-name
+              - "{{ item }}"
+
+          environment: "{{ snapshot_cli_env }}"
+
+          loop:
+            - "{{ snapshot_s1_name }}"
+            - "{{ snapshot_s2_name }}"
+
+          register: snapshot_cleanup_result
+
+          changed_when: snapshot_cleanup_result.rc == 0
+          failed_when: false
+
+          when:
+            - snapshot_vdev_uuid is defined
+            - snapshot_vdev_uuid | length > 0
+
+        # ----------------------------------------------------
+        # Stop mdsvc-api and TiDB.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Stop mdsvc-api and TiDB stack."
+          ansible.builtin.set_fact:
+            teardown_status: >-
+              {{ lookup('tidb_setup', 'docker_teardown') }}
+
+          failed_when: false
