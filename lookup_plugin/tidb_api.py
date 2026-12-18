@@ -655,10 +655,14 @@ class LookupModule(LookupBase):
             "create_vdev": ("POST", "/api/vdev"),
             "get_vdev": ("GET", "/api/vdev"),
             "mount_vdev": ("POST", "/api/vdev/mount"),
+            "delete_vdev": ("DELETE", "/api/vdev"),
+            "unmount_vdev": ("POST", "/api/vdev/unmount"),
 
             # Snapshot lookup APIs
             "get_snapshot": ("GET", "/api/snapshot"),
             "get_snapshot_name": ("GET", "/api/snapshot/name"),
+            "delete_snapshot": ("DELETE", "/api/snapshot"),
+            "list_snapshots": ("GET", "/api/snapshot/list"),
 
             "get_chunk": ("GET", "/api/chunk"),
             "get_chunks": ("GET", "/api/chunks"),

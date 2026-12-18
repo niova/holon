@@ -1,0 +1,135 @@
+---
+- name: tidb_fenced_client_io.yml
+  hosts: localhost
+  connection: local
+  vars:
+    api_base_url: http://localhost:8081
+    cp_username: admin
+    cp_password: admin
+    test_logdir: "{{ ClusterParams.base_dir }}/{{ ClusterParams.raft_uuid }}/fenced-client-io"
+    test_script: "{{ playbook_dir }}/../scripts/fenced-client-io-test.sh"
+    nisd_nodes:
+      - {uuid: '1a93c9af-5184-49b4-972b-1c94a2057e74', peer: 13000, client: 13001}
+      - {uuid: '1a93c9af-5184-49b4-972b-1c94a2057e75', peer: 13002, client: 13003}
+      - {uuid: '1a93c9af-5184-49b4-972b-1c94a2057e76', peer: 13004, client: 13005}
+  tasks:
+    - name: Validate test configuration.
+      ansible.builtin.assert:
+        that:
+          - app_type == 'tidb'
+          - fenced_redundancy is defined
+        fail_msg: Set fenced_redundancy to the confirmed three-replica CP enum.
+    - block:
+        - name: Start CP.
+          ansible.builtin.set_fact:
+            setup_status: "{{ lookup('tidb_setup', 'docker_setup') }}"
+        - name: Wait for CP.
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/swagger/"
+            status_code: [200, 301, 302]
+          register: health
+          until: health.status in [200, 301, 302]
+          retries: 90
+          delay: 2
+        - name: Login.
+          ansible.builtin.set_fact:
+            login: "{{ lookup('tidb_api', 'login', base_url=api_base_url, username=cp_username, password=cp_password) }}"
+          no_log: true
+        - name: Create log directory.
+          ansible.builtin.file:
+            path: "{{ test_logdir }}"
+            state: directory
+            mode: '0755'
+        - name: Create backing files.
+          ansible.builtin.debug:
+            msg: "{{ lookup('helper', 'create_dd_file', '/fenced-' ~ item.uuid ~ '.device', '64M', 160) }}"
+          loop: "{{ nisd_nodes }}"
+          register: backing
+        - name: Generate infrastructure JSON.
+          ansible.builtin.shell: |
+            python3 - <<'PY'
+            import json, os
+            nodes = json.loads(os.environ['NODES'])
+            paths = json.loads(os.environ['PATHS'])
+            racks = []
+            for i, (node, path) in enumerate(zip(nodes, paths), 1):
+                size = 10737418240
+                nisd = dict(id=node['uuid'], peer_port=node['peer'], total_size=size,
+                            available_size=size, socket_path=f'/var/run/nisd-{i}.sock',
+                            net_info=[dict(ip_addr='127.0.0.1', port=node['peer'])])
+                device = dict(name='NVMe-0', device_path=path, serial_number=f'FENCE-{i}',
+                              state=2, size=size, partitions=[dict(partition_path=path, size=size, nisd=nisd)])
+                hv = dict(name=f'HV-{i}', port_range='13000-13100', ssh_port='22',
+                          rdma_enabled=True, ip_addrs=['127.0.0.1'], devices=[device])
+                racks.append(dict(name=f'Rack-{i}', location='row-1', specification='42U', hypervisors=[hv]))
+            print(json.dumps(dict(pdus=[dict(name='PDU-A', location='row-1', specification='spec', power_cap='10kW', racks=racks)])))
+            PY
+          environment:
+            NODES: "{{ nisd_nodes | to_json }}"
+            PATHS: "{{ backing.results | map(attribute='msg') | list | to_json }}"
+          register: infra_json
+          changed_when: false
+        - name: Create infrastructure.
+          ansible.builtin.set_fact:
+            infra: "{{ lookup('tidb_api', 'create_infra', base_url=api_base_url, token=login.access_token, body=infra_json.stdout | from_json) }}"
+        - name: Initialize NISDs.
+          ansible.builtin.debug:
+            msg: "{{ lookup('nisd_handler', 'run-niova-block-ctl', {'nisd_device_path': backing.results[idx].msg, 'nisd_uuid': item.uuid}) }}"
+          loop: "{{ nisd_nodes }}"
+          loop_control:
+            index_var: idx
+        - name: Start NISDs.
+          ansible.builtin.debug:
+            msg: "{{ lookup('nisd_handler', 'run_nisd', {'nisd_device_path': backing.results[idx].msg, 'nisd_uuid': item.uuid, 'peer_port': item.peer | string, 'client_port': item.client | string, 'enable_auth': 1}) }}"
+          loop: "{{ nisd_nodes }}"
+          loop_control:
+            index_var: idx
+        - name: Wait for each NISD registration.
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/api/resource?type=nisd"
+            headers:
+              Authorization: "Bearer {{ login.access_token }}"
+            return_content: true
+          register: resources
+          until: item.uuid in (resources.content | default(''))
+          retries: 30
+          delay: 2
+          loop: "{{ nisd_nodes }}"
+          no_log: true
+        - name: Create replicated VDEV.
+          ansible.builtin.set_fact:
+            vdev: "{{ lookup('tidb_api', 'create_vdev', base_url=api_base_url, token=login.access_token, body={'size_bytes': 8589934592, 'data_blk_cnt': 1, 'redundancy': fenced_redundancy | int}) }}"
+        - name: Store VDEV identity.
+          ansible.builtin.set_fact:
+            vdev_uuid: "{{ vdev.vdev_id | default(vdev.uuid) }}"
+        - name: Collect chunk placements for verification.
+          ansible.builtin.set_fact:
+            placements: "{{ lookup('tidb_api', 'get_chunks', base_url=api_base_url, token=login.access_token, params={'vdev_id': vdev_uuid}) }}"
+        - name: Save chunk placement response.
+          ansible.builtin.copy:
+            content: "{{ placements | to_nice_json }}"
+            dest: "{{ test_logdir }}/placements.json"
+        - name: Run fencing test.
+          ansible.builtin.command:
+            argv: [bash, "{{ test_script }}"]
+          environment:
+            VDEV_UUID: "{{ vdev_uuid }}"
+            TEST_LOGDIR: "{{ test_logdir }}"
+            NIOVA_UBLK: "{{ (lookup('env', 'NIOVA_BIN_PATH') ~ '/bin/niova-ublk') if lookup('env', 'NIOVA_BIN_PATH') else 'niova-ublk' }}"
+            NIOVA_GOSSIP_PATH: "{{ lookup('env', 'NIOVA_WORKSPACE') }}/mdsvc-tidb/configs/gossipNodes"
+            NIOVA_GOSSIP_KEY: dummy
+            NIOVA_BLOCK_CP_AUTH_USERNAME: "{{ cp_username }}"
+            NIOVA_BLOCK_CP_AUTH_SECRET: "{{ cp_password }}"
+            NIOVA_BLOCK_MDSVC_GET_CHUNKS_LIMIT: '256'
+            NIOVA_BLOCK_PROXY_TAG: mdsvc-tidb
+            NIOVA_BLOCK_UBLK_UNIFIED: '0'
+          register: test_result
+        - name: Report result.
+          ansible.builtin.debug:
+            var: test_result.stdout_lines
+      always:
+        - name: Stop CP stack.
+          ansible.builtin.set_fact:
+            teardown_status: "{{ lookup('tidb_setup', 'docker_teardown') }}"
+          failed_when: false
+          when: setup_status is defined
