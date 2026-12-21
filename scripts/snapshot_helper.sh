@@ -368,18 +368,29 @@ start_snapshot_mount()
 {
     local snapshot_name="$1"
     local tag="${2:-${snapshot_name}}"
-    local ro_client_uuid before_file after_file deadline new_devices
+    local ro_client_uuid before_file after_file
+    local deadline new_devices device_count device_size
+    local ublk_log readiness_log
 
     : "${NIOVA_UBLK:?NIOVA_UBLK is required for snapshot mount}"
+
     require_command "${NIOVA_UBLK}"
+    require_command blockdev
+    require_command timeout
 
     stop_snapshot_mount
 
     ro_client_uuid="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+
     before_file="${TEST_LOGDIR}/${tag}-ublk-before.txt"
     after_file="${TEST_LOGDIR}/${tag}-ublk-after.txt"
+    ublk_log="${TEST_LOGDIR}/${tag}-snapshot-ublk.log"
+    readiness_log="${TEST_LOGDIR}/${tag}-ublk-readiness.log"
+
+    : > "${readiness_log}"
 
     list_ublk_devices | sort > "${before_file}"
+
     log "Mounting snapshot '${snapshot_name}' read-only"
 
     setsid sudo -E "${NIOVA_UBLK}" \
@@ -389,56 +400,89 @@ start_snapshot_mount()
         -k "snapshot_name=${snapshot_name}" \
         -q 128 \
         -b 1048576 \
-        >"${TEST_LOGDIR}/${tag}-snapshot-ublk.log" 2>&1 &
+        >"${ublk_log}" 2>&1 &
 
     RO_LAUNCH_PID=$!
     RO_DEVICE=""
     deadline=$((SECONDS + UBLK_TIMEOUT))
 
     while (( SECONDS < deadline )); do
-        list_ublk_devices | sort > "${after_file}"
-        new_devices="$(comm -13 "${before_file}" "${after_file}" || true)"
 
-        if [[ $(printf '%s\n' "${new_devices}" | sed '/^$/d' | wc -l) -eq 1 ]]; then
-            RO_DEVICE="$(printf '%s\n' "${new_devices}" | sed '/^$/d')"
-            require_block_device "${RO_DEVICE}"
-            log "Snapshot '${snapshot_name}' mounted as ${RO_DEVICE}"
-            return 0
+        # Verify the launch process is still running.
+        if ! kill -0 "${RO_LAUNCH_PID}" 2>/dev/null; then
+            tail -100 "${ublk_log}" >&2 || true
+            fail "snapshot niova-ublk exited during initialization"
         fi
 
-        if ! kill -0 "${RO_LAUNCH_PID}" 2>/dev/null; then
-            tail -100 "${TEST_LOGDIR}/${tag}-snapshot-ublk.log" >&2 || true
-            fail "snapshot niova-ublk exited before creating a device for ${snapshot_name}"
+        list_ublk_devices | sort > "${after_file}"
+
+        new_devices="$(comm -13 \
+            "${before_file}" "${after_file}")"
+
+        device_count="$(printf '%s\n' "${new_devices}" \
+            | sed '/^$/d' | wc -l)"
+
+        if (( device_count > 1 )); then
+            fail "multiple unexpected UBLK devices: ${new_devices}"
+        fi
+
+        if (( device_count == 1 )); then
+            RO_DEVICE="$(printf '%s\n' "${new_devices}" \
+                | sed '/^$/d')"
+
+            if [[ -b "${RO_DEVICE}" ]]; then
+
+                # Verify that the device can be opened
+                # and reports a valid capacity.
+                if device_size="$(
+                    sudo timeout 2 blockdev --getsize64 \
+                        "${RO_DEVICE}" 2>>"${readiness_log}"
+                )" &&
+                    [[ "${device_size}" =~ ^[1-9][0-9]*$ ]]; then
+
+                    # Verify actual read I/O.
+                    if sudo timeout 3 dd \
+                        if="${RO_DEVICE}" \
+                        of=/dev/null \
+                        bs="${VBLK_SIZE_BYTES}" \
+                        count=1 \
+                        iflag=direct \
+                        status=none \
+                        >>"${readiness_log}" 2>&1; then
+
+                        if kill -0 "${RO_LAUNCH_PID}" 2>/dev/null; then
+                            log "Snapshot '${snapshot_name}' mounted as ${RO_DEVICE}"
+                            log "RO device ready: capacity=${device_size} bytes"
+                            return 0
+                        fi
+                    fi
+                fi
+            fi
         fi
 
         sleep 0.2
     done
 
-    tail -100 "${TEST_LOGDIR}/${tag}-snapshot-ublk.log" >&2 || true
-    fail "timed out waiting for RO device for snapshot ${snapshot_name}"
-}
+    # Collect diagnostics before cleanup.
+    {
+        echo "=== UBLK devices ==="
+        sudo timeout 5 ublk list || true
 
-stop_snapshot_mount()
-{
-    [[ -n "${RO_LAUNCH_PID:-}" ]] || return 0
+        echo "=== UBLK processes ==="
+        pgrep -af niova-ublk || true
 
-    if kill -0 "${RO_LAUNCH_PID}" 2>/dev/null; then
-        sudo kill -TERM -- "-${RO_LAUNCH_PID}" 2>/dev/null ||
-            kill -TERM "${RO_LAUNCH_PID}" 2>/dev/null || true
+        echo "=== Device information ==="
+        ls -l /dev/ublkb* || true
 
-        local deadline=$((SECONDS + 10))
-        while kill -0 "${RO_LAUNCH_PID}" 2>/dev/null && (( SECONDS < deadline )); do
-            sleep 0.2
-        done
+        echo "=== Kernel logs ==="
+        sudo dmesg | tail -100 || true
 
-        if kill -0 "${RO_LAUNCH_PID}" 2>/dev/null; then
-            sudo kill -KILL -- "-${RO_LAUNCH_PID}" 2>/dev/null ||
-                kill -KILL "${RO_LAUNCH_PID}" 2>/dev/null || true
-        fi
-    fi
+    } >>"${readiness_log}" 2>&1
 
-    RO_LAUNCH_PID=""
-    RO_DEVICE=""
+    tail -100 "${ublk_log}" >&2 || true
+    tail -100 "${readiness_log}" >&2 || true
+
+    fail "RO device for snapshot ${snapshot_name} did not become ready within ${UBLK_TIMEOUT}s"
 }
 
 # Used by writes-resume tests. The PID is stored in BACKGROUND_WRITER_PID.
