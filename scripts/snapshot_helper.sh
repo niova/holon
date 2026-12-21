@@ -485,6 +485,31 @@ start_snapshot_mount()
     fail "RO device for snapshot ${snapshot_name} did not become ready within ${UBLK_TIMEOUT}s"
 }
 
+stop_snapshot_mount()
+{
+    [[ -n "${RO_LAUNCH_PID:-}" ]] || return 0
+
+    if kill -0 "${RO_LAUNCH_PID}" 2>/dev/null; then
+        sudo kill -TERM -- "-${RO_LAUNCH_PID}" 2>/dev/null ||
+            kill -TERM "${RO_LAUNCH_PID}" 2>/dev/null || true
+
+        local deadline=$((SECONDS + 10))
+
+        while kill -0 "${RO_LAUNCH_PID}" 2>/dev/null &&
+              (( SECONDS < deadline )); do
+            sleep 0.2
+        done
+
+        if kill -0 "${RO_LAUNCH_PID}" 2>/dev/null; then
+            sudo kill -KILL -- "-${RO_LAUNCH_PID}" 2>/dev/null ||
+                kill -KILL "${RO_LAUNCH_PID}" 2>/dev/null || true
+        fi
+    fi
+
+    RO_LAUNCH_PID=""
+    RO_DEVICE=""
+}
+
 # Used by writes-resume tests. The PID is stored in BACKGROUND_WRITER_PID.
 fio_start_background_writer()
 {
