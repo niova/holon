@@ -25,7 +25,7 @@ done
 [[ "$EXPECTED_STALE_EXIT_CODE" =~ ^[1-9][0-9]*$ ]] &&
     ((EXPECTED_STALE_EXIT_CODE > 0 && EXPECTED_STALE_EXIT_CODE < 128)) ||
     fail "Invalid expected stale-client exit code"
-for cmd in sudo timeout dd python3 cmp grep sort mktemp blockdev "$NIOVA_UBLK"; do
+for cmd in sudo timeout dd python3 cmp grep find sort comm mktemp blockdev "$NIOVA_UBLK"; do
     command -v "$cmd" >/dev/null || fail "Missing command: $cmd"
 done
 sudo -n true || fail "Passwordless sudo is required"
@@ -117,9 +117,13 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+list_devices() {
+    find /dev -maxdepth 1 -type b -name 'ublkb*' | sort
+}
+
 mount_client() {
-    local c=$1 deadline pid comm_name size remaining marker dev_id device other
-    local -a markers
+    local c=$1 deadline pid comm_name size remaining device
+    local -a devices
     if ((LAST_MOUNT_READY >= 0)); then
         remaining=$((LAST_MOUNT_READY + MOUNT_COOLDOWN_SEC - SECONDS))
         if ((remaining > 0)); then
@@ -128,6 +132,7 @@ mount_client() {
         fi
     fi
     UUIDS[$c]=$(python3 -c 'import uuid; print(uuid.uuid4())')
+    list_devices > "$RUN_DIR/$c-before"
     # Use a fresh instance-specific log and record the actual client PID.
     # Waiting on the sudo launcher retains its exit status.
     sudo -n -E bash -c 'umask 022; printf "%s\n" "$$" > "$1"; shift; exec "$@"' \
@@ -136,42 +141,48 @@ mount_client() {
         -q 128 -b 1048576 -T > "$RUN_DIR/$c-ublk.log" 2>&1 &
     LAUNCH[$c]=$!
     deadline=$((SECONDS + UBLK_TIMEOUT))
+
     while ((SECONDS < deadline)); do
         track_client "$c"
-        # Source emits this only once the kernel device has started.
-        mapfile -t markers < <(
-            grep -Eo 'ublk-dev-ready: dev_id=[0-9]+ path=/dev/ublkb[0-9]+' \
-                "$RUN_DIR/$c-ublk.log" | sort -u || true
+
+        list_devices > "$RUN_DIR/$c-after"
+
+        mapfile -t devices < <(
+            comm -13 "$RUN_DIR/$c-before" "$RUN_DIR/$c-after"
         )
-        (("${#markers[@]}" <= 1)) || fail "Ambiguous readiness marker for client $c"
-        if (("${#markers[@]}" == 1)) && alive "$c"; then
-            marker=${markers[0]}
-            [[ "$marker" =~ ^ublk-dev-ready:\ dev_id=([0-9]+)\ path=(/dev/ublkb[0-9]+)$ ]] ||
-                fail "Invalid readiness marker for client $c"
-            dev_id=${BASH_REMATCH[1]}
-            device=${BASH_REMATCH[2]}
-            [[ "$device" == "/dev/ublkb$dev_id" ]] ||
-                fail "Readiness marker device ID/path mismatch"
-            for other in "${!DEVS[@]}"; do
-                if [[ "$other" != "$c" && "${DEVS[$other]}" == "$device" ]] && alive "$other"; then
-                    fail "Client $c reported the device of another live client"
-                fi
-            done
+
+        (("${#devices[@]}" <= 1)) ||
+            fail "Unexpected concurrent ublk device creation"
+
+        if (("${#devices[@]}" == 1)) && alive "$c"; then
+            device=${devices[0]}
             pid=${PIDS[$c]}
+
+            [[ "$device" =~ ^/dev/ublkb[0-9]+$ ]] ||
+                fail "Unexpected block device: $device"
+
             comm_name=$(cat "/proc/$pid/comm" 2>/dev/null || true)
+
             if [[ "$comm_name" == niova-ublk && -b "$device" ]] &&
-               size=$(timeout -k 2 3 sudo -n blockdev --getsize64 "$device" 2>/dev/null) &&
-               [[ "$size" == "$EXPECTED_VDEV_SIZE" ]]; then
+            size=$(timeout -k 2 3 sudo -n blockdev \
+                --getsize64 "$device" 2>/dev/null) &&
+            [[ "$size" == "$EXPECTED_VDEV_SIZE" ]]; then
+
                 DEVS[$c]=$device
                 LAST_MOUNT_READY=$SECONDS
-                log "Client $c mounted: ${DEVS[$c]}, pid=$pid, uuid=${UUIDS[$c]}"
+
+                log "Client $c mounted: $device, pid=$pid, size=$size"
                 return
             fi
         fi
-        running "${LAUNCH[$c]}" || fail "Client $c exited during mount; see $c-ublk.log"
+
+        running "${LAUNCH[$c]}" ||
+            fail "Client $c exited during mount; see $c-ublk.log"
+
         sleep .2
     done
-    fail "Client $c mount timed out; inspect the ublk-dev-ready marker in $c-ublk.log"
+
+    fail "Client $c mount timed out; see $c-ublk.log and device lists"
 }
 
 # Use a small aligned test region on the disposable VDEV only.
