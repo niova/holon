@@ -6,23 +6,42 @@
     api_base_url: http://localhost:8081
     cp_username: admin
     cp_password: admin
+    fenced_vdev_size: 8589934592
+    fenced_io_timeout: 30
+    fenced_ublk_timeout: 45
+    fenced_exit_timeout: 30
+    fenced_mount_cooldown_sec: 6
+    # Proposed Linux ESTALE process exit status; update if policy changes.
+    fenced_expected_stale_exit_code: 116
     test_logdir: "{{ ClusterParams.base_dir }}/{{ ClusterParams.raft_uuid }}/fenced-client-io"
     test_script: "{{ playbook_dir }}/../scripts/fenced-client-io-test.sh"
     nisd_nodes:
       - {uuid: '1a93c9af-5184-49b4-972b-1c94a2057e74', peer: 13000, client: 13001}
       - {uuid: '1a93c9af-5184-49b4-972b-1c94a2057e75', peer: 13002, client: 13003}
       - {uuid: '1a93c9af-5184-49b4-972b-1c94a2057e76', peer: 13004, client: 13005}
+
   tasks:
     - name: Validate test configuration.
       ansible.builtin.assert:
         that:
           - app_type == 'tidb'
-          - fenced_redundancy is defined
-        fail_msg: Set fenced_redundancy to the confirmed three-replica CP enum.
+          - nisd_nodes | length == 3
+          - fenced_mount_cooldown_sec | int >= 6
+        fail_msg: >-
+          Fenced client recipes require app_type=tidb, three NISDs and
+          a mount cooldown of at least six seconds.
+
     - block:
+        - name: Create log directory.
+          ansible.builtin.file:
+            path: "{{ test_logdir }}"
+            state: directory
+            mode: '0755'
+
         - name: Start CP.
           ansible.builtin.set_fact:
             setup_status: "{{ lookup('tidb_setup', 'docker_setup') }}"
+
         - name: Wait for CP.
           ansible.builtin.uri:
             url: "{{ api_base_url }}/swagger/"
@@ -31,20 +50,18 @@
           until: health.status in [200, 301, 302]
           retries: 90
           delay: 2
+
         - name: Login.
           ansible.builtin.set_fact:
             login: "{{ lookup('tidb_api', 'login', base_url=api_base_url, username=cp_username, password=cp_password) }}"
           no_log: true
-        - name: Create log directory.
-          ansible.builtin.file:
-            path: "{{ test_logdir }}"
-            state: directory
-            mode: '0755'
+
         - name: Create backing files.
           ansible.builtin.debug:
             msg: "{{ lookup('helper', 'create_dd_file', '/fenced-' ~ item.uuid ~ '.device', '64M', 160) }}"
           loop: "{{ nisd_nodes }}"
           register: backing
+
         - name: Generate infrastructure JSON.
           ansible.builtin.shell: |
             python3 - <<'PY'
@@ -69,21 +86,25 @@
             PATHS: "{{ backing.results | map(attribute='msg') | list | to_json }}"
           register: infra_json
           changed_when: false
+
         - name: Create infrastructure.
           ansible.builtin.set_fact:
             infra: "{{ lookup('tidb_api', 'create_infra', base_url=api_base_url, token=login.access_token, body=infra_json.stdout | from_json) }}"
+
         - name: Initialize NISDs.
           ansible.builtin.debug:
             msg: "{{ lookup('nisd_handler', 'run-niova-block-ctl', {'nisd_device_path': backing.results[idx].msg, 'nisd_uuid': item.uuid}) }}"
           loop: "{{ nisd_nodes }}"
           loop_control:
             index_var: idx
+
         - name: Start NISDs.
           ansible.builtin.debug:
             msg: "{{ lookup('nisd_handler', 'run_nisd', {'nisd_device_path': backing.results[idx].msg, 'nisd_uuid': item.uuid, 'peer_port': item.peer | string, 'client_port': item.client | string, 'enable_auth': 1}) }}"
           loop: "{{ nisd_nodes }}"
           loop_control:
             index_var: idx
+
         - name: Wait for each NISD registration.
           ansible.builtin.uri:
             url: "{{ api_base_url }}/api/resource?type=nisd"
@@ -96,20 +117,52 @@
           delay: 2
           loop: "{{ nisd_nodes }}"
           no_log: true
-        - name: Create replicated VDEV.
+
+        - name: Create replicated disposable VDEV.
           ansible.builtin.set_fact:
-            vdev: "{{ lookup('tidb_api', 'create_vdev', base_url=api_base_url, token=login.access_token, body={'size_bytes': 8589934592, 'data_blk_cnt': 1, 'redundancy': fenced_redundancy | int}) }}"
+            vdev: "{{ lookup('tidb_api', 'create_vdev', base_url=api_base_url, token=login.access_token, body={'size_bytes': fenced_vdev_size | int, 'data_blk_cnt': 3, 'parity_blk_cnt': 0, 'redundancy': 0}) }}"
+
         - name: Store VDEV identity.
           ansible.builtin.set_fact:
-            vdev_uuid: "{{ vdev.vdev_id | default(vdev.uuid) }}"
-        - name: Collect chunk placements for verification.
+            vdev_uuid: "{{ vdev.vdev_id | default(vdev.uuid | default('')) }}"
+
+        - name: Require a VDEV identity.
+          ansible.builtin.assert:
+            that:
+              - vdev_uuid | length > 0
+
+        - name: Collect initial chunk placements for investigation.
           ansible.builtin.set_fact:
             placements: "{{ lookup('tidb_api', 'get_chunks', base_url=api_base_url, token=login.access_token, params={'vdev_id': vdev_uuid}) }}"
-        - name: Save chunk placement response.
+
+        - name: Verify initial placement query completed.
+          ansible.builtin.assert:
+            that:
+              - placements.pagination_complete | default(false)
+              - placements.chunks is defined
+              - placements.chunks | length > 0
+              - placements.vdev_id == vdev_uuid
+
+        - name: Verify every chunk uses the three expected replicas.
+          ansible.builtin.assert:
+            that:
+              - item.data_blk_cnt | int == 3
+              - item.parity_blk_cnt | default(0) | int == 0
+              - item.redundancy | default(0) | int == 0
+              - item.nisd_ids | length == 3
+              - item.nisd_ids | sort == nisd_nodes | map(attribute='uuid') | list | sort
+            fail_msg: "Unexpected replication geometry for chunk {{ item.chunk_idx }}."
+          loop: "{{ placements.chunks }}"
+          loop_control:
+            label: "{{ item.chunk_idx }}"
+
+        - name: Save initial chunk placement response.
           ansible.builtin.copy:
             content: "{{ placements | to_nice_json }}"
-            dest: "{{ test_logdir }}/placements.json"
-        - name: Run fencing test.
+            dest: "{{ test_logdir }}/placements-before.json"
+            mode: '0644'
+
+        - name: Run fenced client regression (stale write and stale read).
           ansible.builtin.command:
             argv: [bash, "{{ test_script }}"]
           environment:
@@ -123,10 +176,69 @@
             NIOVA_BLOCK_MDSVC_GET_CHUNKS_LIMIT: '256'
             NIOVA_BLOCK_PROXY_TAG: mdsvc-tidb
             NIOVA_BLOCK_UBLK_UNIFIED: '0'
+            IO_TIMEOUT: "{{ fenced_io_timeout | string }}"
+            UBLK_TIMEOUT: "{{ fenced_ublk_timeout | string }}"
+            EXIT_TIMEOUT: "{{ fenced_exit_timeout | string }}"
+            MOUNT_COOLDOWN_SEC: "{{ fenced_mount_cooldown_sec | string }}"
+            EXPECTED_STALE_EXIT_CODE: "{{ fenced_expected_stale_exit_code | string }}"
+            EXPECTED_VDEV_SIZE: "{{ fenced_vdev_size | string }}"
           register: test_result
-        - name: Report result.
+          failed_when: false
+
+        - name: Report test stdout and stderr.
           ansible.builtin.debug:
-            var: test_result.stdout_lines
+            msg:
+              - "Return code: {{ test_result.rc }}"
+              - "{{ test_result.stdout_lines }}"
+              - "{{ test_result.stderr_lines }}"
+
+        - name: Capture final chunk placements.
+          block:
+            - name: Query chunk placements.
+              ansible.builtin.set_fact:
+                final_placements: "{{ lookup('tidb_api', 'get_chunks', base_url=api_base_url, token=login.access_token, params={'vdev_id': vdev_uuid}) }}"
+
+            - name: Save final chunk placement response.
+              ansible.builtin.copy:
+                content: "{{ final_placements | to_nice_json }}"
+                dest: "{{ test_logdir }}/placements-after.json"
+                mode: '0644'
+
+            - name: Record successful diagnostic capture.
+              ansible.builtin.set_fact:
+                final_placements_captured: true
+          rescue:
+            - name: Warn if diagnostic capture failed.
+              ansible.builtin.debug:
+                msg: "Final placements unavailable; inspect CP logs. A passing I/O test also requires successful placement verification."
+
+        - name: Require the fenced client regression to pass.
+          ansible.builtin.assert:
+            that:
+              - test_result.rc == 0
+              - "'PASS:' in test_result.stdout"
+            fail_msg: >-
+              Stale-client I/O or exit behavior failed. Review the per-client
+              ublk logs, exit-code files and stale-I/O logs in {{ test_logdir }}.
+
+        - name: Require the final placement query to succeed.
+          ansible.builtin.assert:
+            that:
+              - final_placements_captured | default(false)
+              - final_placements.pagination_complete | default(false)
+              - final_placements.vdev_id == vdev_uuid
+              - final_placements.chunks is defined
+              - final_placements.chunks | length == placements.chunks | length
+            fail_msg: "Unable to validate final chunk placements."
+
+        - name: Verify chunk placement and replica order have not changed.
+          ansible.builtin.assert:
+            that:
+              - (final_placements.chunks | sort(attribute='chunk_idx')) == (placements.chunks | sort(attribute='chunk_idx'))
+            fail_msg: >-
+              Chunk placements changed during the regression test. Compare
+              placements-before.json and placements-after.json in {{ test_logdir }}.
+
       always:
         - name: Stop CP stack.
           ansible.builtin.set_fact:
