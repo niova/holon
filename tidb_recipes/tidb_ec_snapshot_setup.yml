@@ -1,0 +1,193 @@
+---
+- name: tidb_ec_snapshot_setup.yml
+  hosts: localhost
+  connection: local
+
+  vars:
+    snapshot_api_base_url: "http://localhost:8081"
+    snapshot_cp_username: "admin"
+    snapshot_cp_password: "admin"
+
+    vdev_payload: >-
+      {{ playbook_dir }}/../examples/create_ec_sample_vdev.json
+
+  tasks:
+    - name: Validate application type and EC test pool.
+      ansible.builtin.assert:
+        that:
+          - app_type == "tidb"
+          - ec_nisd_uuids is defined
+          - ec_nisd_uuids | length > 0
+
+    - name: Read EC VDEV configuration.
+      ansible.builtin.set_fact:
+        ec_vdev_config: >-
+          {{ lookup('file', vdev_payload) | from_json }}
+
+    - name: Validate EC configuration.
+      ansible.builtin.assert:
+        that:
+          - ec_vdev_config.data_blk_cnt | int > 1
+          - ec_vdev_config.parity_blk_cnt | int > 0
+          - ec_vdev_config.size_bytes | int > 0
+          - >-
+            (ec_nisd_uuids | unique | length) >=
+            ((ec_vdev_config.data_blk_cnt | int) +
+             (ec_vdev_config.parity_blk_cnt | int))
+
+    - name: Start mdsvc-tidb.
+      ansible.builtin.set_fact:
+        setup_status: "{{ lookup('tidb_setup', 'docker_setup') }}"
+
+    - name: Wait for mdsvc-api.
+      ansible.builtin.uri:
+        url: "{{ snapshot_api_base_url }}/swagger/"
+        method: GET
+        status_code: [200, 301, 302]
+      register: api_health
+      retries: 90
+      delay: 2
+      until: api_health.status in [200, 301, 302]
+
+    - name: Login to control plane.
+      ansible.builtin.set_fact:
+        snapshot_login_result: >-
+          {{
+            lookup(
+              'tidb_api',
+              'login',
+              base_url=snapshot_api_base_url,
+              username=snapshot_cp_username,
+              password=snapshot_cp_password
+            )
+          }}
+      no_log: true
+
+    - name: Verify login.
+      ansible.builtin.assert:
+        that:
+          - snapshot_login_result.access_token is defined
+          - snapshot_login_result.access_token | length > 0
+      no_log: true
+
+    - name: Verify registered EC NISDs.
+      ansible.builtin.uri:
+        url: "{{ snapshot_api_base_url }}/api/resource?type=nisd"
+        method: GET
+        headers:
+          Authorization: >-
+            Bearer {{ snapshot_login_result.access_token }}
+        status_code: 200
+        return_content: true
+      register: nisd_resources
+      retries: 30
+      delay: 2
+      until: item in (nisd_resources.content | default(''))
+      loop: "{{ ec_nisd_uuids }}"
+      no_log: true
+
+    - name: Create EC VDEV.
+      ansible.builtin.set_fact:
+        snapshot_vdev_result: >-
+          {{
+            lookup(
+              'tidb_api',
+              'create_vdev',
+              base_url=snapshot_api_base_url,
+              token=snapshot_login_result.access_token,
+              file=vdev_payload
+            )
+          }}
+
+    - name: Store VDEV UUID.
+      ansible.builtin.set_fact:
+        snapshot_vdev_uuid: >-
+          {{
+            snapshot_vdev_result.vdev_id
+            | default(snapshot_vdev_result.uuid)
+          }}
+
+    - name: Verify VDEV creation.
+      ansible.builtin.assert:
+        that:
+          - snapshot_vdev_uuid is defined
+          - snapshot_vdev_uuid | length > 0
+
+    - name: Start live RW UBLK client.
+      vars:
+        input_param:
+          cp_mode: 1
+          enable_auth: 1
+          nisd_uuid: "{{ ec_nisd_uuids[0] }}"
+          vdev_uuid: "{{ snapshot_vdev_uuid }}"
+          user_name: "{{ snapshot_cp_username }}"
+          user_secret: "{{ snapshot_cp_password }}"
+      ansible.builtin.set_fact:
+        live_ublk_result: >-
+          {{
+            lookup(
+              'nisd_handler',
+              'run_ublk_device',
+              input_param
+            )
+          }}
+
+    - name: Store live client information.
+      ansible.builtin.set_fact:
+        snapshot_live_device: "{{ live_ublk_result.device_path }}"
+        snapshot_live_pid: "{{ live_ublk_result.pid }}"
+        snapshot_live_client_uuid: "{{ live_ublk_result.client_uuid }}"
+        snapshot_live_log: "{{ live_ublk_result.log_file }}"
+
+    - name: Verify live block device.
+      ansible.builtin.stat:
+        path: "{{ snapshot_live_device }}"
+      register: live_device_stat
+
+    - name: Assert live block device exists.
+      ansible.builtin.assert:
+        that:
+          - live_device_stat.stat.exists
+          - live_device_stat.stat.isblk | default(false)
+
+    - name: Verify EC VDEV capacity.
+      ansible.builtin.command:
+        argv:
+          - sudo
+          - blockdev
+          - --getsize64
+          - "{{ snapshot_live_device }}"
+      register: live_device_size
+      changed_when: false
+
+    - name: Assert expected VDEV capacity.
+      ansible.builtin.assert:
+        that:
+          - >-
+            (live_device_size.stdout | int) ==
+            (ec_vdev_config.size_bytes | int)
+
+    - name: Verify live device supports read I/O.
+      ansible.builtin.command:
+        argv:
+          - sudo
+          - timeout
+          - "10"
+          - dd
+          - "if={{ snapshot_live_device }}"
+          - of=/dev/null
+          - bs=4096
+          - count=1
+          - iflag=direct
+          - status=none
+      changed_when: false
+
+    - name: Display EC setup summary.
+      ansible.builtin.debug:
+        msg:
+          - "VDEV UUID: {{ snapshot_vdev_uuid }}"
+          - "Live device: {{ snapshot_live_device }}"
+          - "RW PID: {{ snapshot_live_pid }}"
+          - "Client UUID: {{ snapshot_live_client_uuid }}"
+          - "Client log: {{ snapshot_live_log }}"
+          - "EC VDEV setup successful"
