@@ -378,7 +378,8 @@ start_snapshot_mount()
     require_command blockdev
     require_command timeout
 
-    stop_snapshot_mount
+    stop_snapshot_mount ||
+        fail "previous RO snapshot mount was not fully removed"
 
     ro_client_uuid="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 
@@ -463,6 +464,9 @@ start_snapshot_mount()
         sleep 0.2
     done
 
+    # Print readiness errors before appending diagnostics.
+    tail -100 "${readiness_log}" >&2 || true
+
     # Collect diagnostics before cleanup.
     {
         echo "=== UBLK devices ==="
@@ -480,29 +484,57 @@ start_snapshot_mount()
     } >>"${readiness_log}" 2>&1
 
     tail -100 "${ublk_log}" >&2 || true
-    tail -100 "${readiness_log}" >&2 || true
 
     fail "RO device for snapshot ${snapshot_name} did not become ready within ${UBLK_TIMEOUT}s"
 }
 
 stop_snapshot_mount()
 {
-    [[ -n "${RO_LAUNCH_PID:-}" ]] || return 0
+    local deadline
 
-    if kill -0 "${RO_LAUNCH_PID}" 2>/dev/null; then
-        sudo kill -TERM -- "-${RO_LAUNCH_PID}" 2>/dev/null ||
-            kill -TERM "${RO_LAUNCH_PID}" 2>/dev/null || true
+    if [[ -n "${RO_LAUNCH_PID:-}" ]]; then
+        if kill -0 "${RO_LAUNCH_PID}" 2>/dev/null; then
+            sudo kill -TERM -- "-${RO_LAUNCH_PID}" 2>/dev/null ||
+                kill -TERM "${RO_LAUNCH_PID}" 2>/dev/null || true
 
-        local deadline=$((SECONDS + 10))
+            deadline=$((SECONDS + 10))
 
-        while kill -0 "${RO_LAUNCH_PID}" 2>/dev/null &&
+            while kill -0 "${RO_LAUNCH_PID}" 2>/dev/null &&
+                  (( SECONDS < deadline )); do
+                sleep 0.2
+            done
+
+            if kill -0 "${RO_LAUNCH_PID}" 2>/dev/null; then
+                sudo kill -KILL -- "-${RO_LAUNCH_PID}" 2>/dev/null ||
+                    kill -KILL "${RO_LAUNCH_PID}" 2>/dev/null || true
+
+                deadline=$((SECONDS + 5))
+
+                while kill -0 "${RO_LAUNCH_PID}" 2>/dev/null &&
+                      (( SECONDS < deadline )); do
+                    sleep 0.2
+                done
+            fi
+
+            if kill -0 "${RO_LAUNCH_PID}" 2>/dev/null; then
+                log "RO UBLK process did not terminate" >&2
+                return 1
+            fi
+        fi
+    fi
+
+    # Wait for the old device node to disappear before remounting.
+    if [[ -n "${RO_DEVICE:-}" ]]; then
+        deadline=$((SECONDS + 5))
+
+        while [[ -e "${RO_DEVICE}" ]] &&
               (( SECONDS < deadline )); do
             sleep 0.2
         done
 
-        if kill -0 "${RO_LAUNCH_PID}" 2>/dev/null; then
-            sudo kill -KILL -- "-${RO_LAUNCH_PID}" 2>/dev/null ||
-                kill -KILL "${RO_LAUNCH_PID}" 2>/dev/null || true
+        if [[ -e "${RO_DEVICE}" ]]; then
+            log "RO device did not disappear: ${RO_DEVICE}" >&2
+            return 1
         fi
     fi
 
