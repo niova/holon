@@ -1,0 +1,922 @@
+# SNAP-06: Delete all snapshots and recreate.
+# Verify that snapshot functionality continues to work
+# after all existing snapshots have been deleted.
+
+- import_playbook: tidb_snapshot_setup.yml
+  vars:
+    snapshot_enable_cp_event_handler: 1
+
+- name: "tidb_snapshot_delete_all_recreate.yml"
+  hosts: localhost
+  connection: local
+
+  vars:
+    recipe_name: "tidb_snapshot_delete_all_recreate"
+
+    api_base_url: "http://localhost:8081"
+    cp_username: "admin"
+    cp_password: "admin"
+
+    holon_repo: "{{ playbook_dir }}/.."
+
+    snapshot_test_script: >-
+      {{ holon_repo }}/scripts/snapshot-delete-all-recreate.sh
+
+    snapshot_test_helpers: >-
+      {{ holon_repo }}/scripts/snapshot_helper.sh
+
+    niova_snapshot_bin: >-
+      {{
+        (lookup('env', 'NIOVA_BIN_PATH') ~ '/bin/niova/niova-snapshot')
+        if lookup('env', 'NIOVA_BIN_PATH')
+        else 'niova-snapshot'
+      }}
+
+    niova_ublk_bin: >-
+      {{
+        (lookup('env', 'NIOVA_BIN_PATH') ~ '/bin/niova-ublk')
+        if lookup('env', 'NIOVA_BIN_PATH')
+        else 'niova-ublk'
+      }}
+
+    gossip_path: >-
+      {{ lookup('env', 'NIOVA_WORKSPACE') }}/mdsvc-tidb/configs/gossipNodes
+
+    snapshot_s1_name: "recreate-s1"
+    snapshot_s2_name: "recreate-s2"
+    snapshot_s3_name: "recreate-s3"
+    snapshot_s4_name: "recreate-s4"
+
+    lookout_uuid: ""
+
+    ncp_event_ping_key: "/ncp_event/ping_enabled"
+
+    nisd_snapshot_stats_path: "/nisd_chunks"
+
+    nisd_snapshot_cleanup_retries: 45
+    nisd_snapshot_cleanup_delay: 1
+
+    snapshot_cli_env:
+      NIOVA_GOSSIP_PATH: "{{ gossip_path }}"
+      NIOVA_GOSSIP_KEY: "dummy"
+      NIOVA_BLOCK_CP_AUTH_USERNAME: "{{ cp_username }}"
+      NIOVA_BLOCK_CP_AUTH_SECRET: "{{ cp_password }}"
+      NIOVA_BLOCK_MDSVC_GET_CHUNKS_LIMIT: "256"
+      NIOVA_BLOCK_PROXY_TAG: "mdsvc-tidb"
+      NIOVA_BLOCK_UBLK_UNIFIED: "0"
+
+  tasks:
+    - block:
+
+        # ----------------------------------------------------
+        # 1. Prepare the test environment.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Build test log directory."
+          ansible.builtin.set_fact:
+            snapshot_test_logdir: >-
+              {{ ClusterParams.base_dir }}/{{ ClusterParams.raft_uuid }}/snapshot-delete-all-recreate
+
+        - name: "{{ recipe_name }}: Verify snapshot test script exists."
+          ansible.builtin.stat:
+            path: "{{ snapshot_test_script }}"
+          register: snapshot_script_stat
+
+        - name: "{{ recipe_name }}: Verify snapshot helper exists."
+          ansible.builtin.stat:
+            path: "{{ snapshot_test_helpers }}"
+          register: snapshot_helper_stat
+
+        - name: "{{ recipe_name }}: Assert test files exist."
+          ansible.builtin.assert:
+            that:
+              - snapshot_script_stat.stat.exists
+              - snapshot_helper_stat.stat.exists
+            fail_msg: >-
+              Snapshot test script or helper is missing.
+
+        - name: "{{ recipe_name }}: Verify niova-snapshot exists."
+          ansible.builtin.stat:
+            path: "{{ niova_snapshot_bin }}"
+          register: snapshot_cli_stat
+          when: "'/' in niova_snapshot_bin"
+
+        - name: "{{ recipe_name }}: Assert snapshot CLI is executable."
+          ansible.builtin.assert:
+            that:
+              - snapshot_cli_stat.stat.exists
+              - snapshot_cli_stat.stat.executable
+          when: "'/' in niova_snapshot_bin"
+
+        # ----------------------------------------------------
+        # 2. Verify common snapshot setup results.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Verify snapshot setup."
+          ansible.builtin.assert:
+            that:
+              - snapshot_login_result is defined
+              - snapshot_login_result.access_token is defined
+              - snapshot_login_result.access_token | length > 0
+              - snapshot_vdev_uuid is defined
+              - snapshot_vdev_uuid | length > 0
+              - snapshot_nisd_uuid is defined
+              - snapshot_nisd_uuid | length > 0
+              - snapshot_live_device is defined
+              - snapshot_live_device | length > 0
+            fail_msg: >-
+              Snapshot setup did not provide the required values.
+
+        - name: "{{ recipe_name }}: Verify live block device."
+          ansible.builtin.stat:
+            path: "{{ snapshot_live_device }}"
+          register: live_device_stat
+
+        - name: "{{ recipe_name }}: Assert live block device is ready."
+          ansible.builtin.assert:
+            that:
+              - live_device_stat.stat.exists
+              - live_device_stat.stat.isblk | default(false)
+            fail_msg: >-
+              Live ublk device is not ready:
+              {{ snapshot_live_device }}
+
+        - name: "{{ recipe_name }}: Verify NISD inspection configuration."
+          ansible.builtin.assert:
+            that:
+              - nisd_snapshot_count_key | trim | length > 0
+            fail_msg: >-
+              Configure NISD_SNAPSHOT_COUNT_KEY using the
+              actual NISD snapshot count lookup key.
+
+        # ----------------------------------------------------
+        # 3. Wait until the NISD async event handler is enabled.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Wait for async-event ping."
+          vars:
+            stage: "wait_for_async_event_ping"
+            ping_state: >-
+              {{
+                lookup(
+                  'niova_ctlrequest',
+                  'lookup',
+                  snapshot_nisd_uuid,
+                  ncp_event_ping_key,
+                  'nisd',
+                  lookout_uuid
+                )
+              }}
+          ansible.builtin.debug:
+            msg: "NCP event ping state: {{ ping_state }}"
+          register: ping_enabled_result
+          retries: 45
+          delay: 1
+          until: >-
+            (
+              lookup(
+                'niova_ctlrequest',
+                'lookup',
+                snapshot_nisd_uuid,
+                ncp_event_ping_key,
+                'nisd',
+                lookout_uuid
+              )['/ncp_event/ping_enabled']
+              | string | lower
+            ) in ['1', 'true']
+
+        # ----------------------------------------------------
+        # 4. Build common shell test environment.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Build snapshot test environment."
+          ansible.builtin.set_fact:
+            snapshot_test_env: >-
+              {{
+                snapshot_cli_env | combine({
+                  'VDEV_UUID': snapshot_vdev_uuid,
+                  'LIVE_DEVICE': snapshot_live_device,
+                  'SNAPSHOT_S1': snapshot_s1_name,
+                  'SNAPSHOT_S2': snapshot_s2_name,
+                  'SNAPSHOT_S3': snapshot_s3_name,
+                  'SNAPSHOT_S4': snapshot_s4_name,
+                  'NIOVA_SNAPSHOT': niova_snapshot_bin,
+                  'NIOVA_UBLK': niova_ublk_bin,
+                  'SNAPSHOT_TEST_HELPERS': snapshot_test_helpers,
+                  'MDSVC_API_URL': api_base_url,
+                  'INTEGRATION_ADMIN_USERNAME': cp_username,
+                  'INTEGRATION_ADMIN_PASSWORD': cp_password,
+                  'TEST_LOGDIR': snapshot_test_logdir,
+                  'MYSQL_HOST': ClusterParams.mysql_host
+                    | default('127.0.0.1'),
+                  'MYSQL_PORT': ClusterParams.mysql_port
+                    | default(4000) | string,
+                  'MYSQL_USER': ClusterParams.mysql_user
+                    | default('root'),
+                  'MYSQL_PWD': ClusterParams.mysql_password
+                    | default('')
+                })
+              }}
+          no_log: true
+
+        # ----------------------------------------------------
+        # 5. Phase 1: Create and delete S1, S2 and S3.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Run delete-all phase."
+          ansible.builtin.command:
+            argv:
+              - bash
+              - "{{ snapshot_test_script }}"
+              - delete-all
+          environment: "{{ snapshot_test_env }}"
+          register: delete_all_result
+          failed_when: false
+
+        - name: "{{ recipe_name }}: Print delete-all output."
+          ansible.builtin.debug:
+            var: delete_all_result.stdout_lines
+
+        - name: "{{ recipe_name }}: Print delete-all errors."
+          ansible.builtin.debug:
+            var: delete_all_result.stderr_lines
+          when: delete_all_result.rc != 0
+
+        - name: "{{ recipe_name }}: Assert delete-all phase succeeded."
+          ansible.builtin.assert:
+            that:
+              - delete_all_result.rc == 0
+              - "'PASS: snapshot delete all phase' in delete_all_result.stdout"
+            fail_msg: >-
+              Delete-all phase failed.
+              Logs: {{ snapshot_test_logdir }}
+
+        # ----------------------------------------------------
+        # 6. Read IDs of all deleted snapshots.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Read deleted snapshot IDs."
+          ansible.builtin.set_fact:
+            snapshot_s1_id: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/s1-id.txt'
+                ) | trim | int
+              }}
+            snapshot_s2_id: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/s2-id.txt'
+                ) | trim | int
+              }}
+            snapshot_s3_id: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/s3-id.txt'
+                ) | trim | int
+              }}
+
+        - name: "{{ recipe_name }}: Build deleted snapshot list."
+          ansible.builtin.set_fact:
+            deleted_snapshots:
+              - name: "{{ snapshot_s1_name }}"
+                id: "{{ snapshot_s1_id }}"
+              - name: "{{ snapshot_s2_name }}"
+                id: "{{ snapshot_s2_id }}"
+              - name: "{{ snapshot_s3_name }}"
+                id: "{{ snapshot_s3_id }}"
+
+        # ----------------------------------------------------
+        # 7. Refresh CP authentication token.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Login to Control Plane."
+          ansible.builtin.set_fact:
+            snapshot_login_result: >-
+              {{
+                lookup(
+                  'tidb_api',
+                  'login',
+                  base_url=api_base_url,
+                  username=cp_username,
+                  password=cp_password
+                )
+              }}
+          no_log: true
+
+        # ----------------------------------------------------
+        # 8. Verify all old snapshots are absent by ID.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Lookup deleted snapshots by ID."
+          ansible.builtin.uri:
+            url: >-
+              {{ api_base_url }}/api/snapshot?vdev_id={{ snapshot_vdev_uuid }}&snapshot_id={{ item.id }}
+            method: GET
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+            status_code: 404
+            return_content: true
+          loop: "{{ deleted_snapshots }}"
+          register: deleted_snapshots_by_id
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify deleted snapshot ID responses."
+          ansible.builtin.assert:
+            that:
+              - item.status == 404
+              - item.json.status | int == 300
+            fail_msg: >-
+              Deleted snapshot lookup did not return StatusNotFound.
+          loop: "{{ deleted_snapshots_by_id.results }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        # ----------------------------------------------------
+        # 9. Verify all old snapshots are absent by name.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Lookup deleted snapshots by name."
+          ansible.builtin.uri:
+            url: >-
+              {{ api_base_url }}/api/snapshot?vdev_id={{ snapshot_vdev_uuid }}&name={{ item.name | urlencode }}
+            method: GET
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+            status_code: 404
+            return_content: true
+          loop: "{{ deleted_snapshots }}"
+          register: deleted_snapshots_by_name
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify deleted snapshot name responses."
+          ansible.builtin.assert:
+            that:
+              - item.status == 404
+              - item.json.status | int == 300
+            fail_msg: >-
+              Deleted snapshot name is still accessible.
+          loop: "{{ deleted_snapshots_by_name.results }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        # ----------------------------------------------------
+        # 10. Verify the CP snapshot list is empty.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Retrieve CP snapshot list."
+          ansible.builtin.uri:
+            url: >-
+              {{ api_base_url }}/api/snapshot/list?vdev_id={{ snapshot_vdev_uuid }}
+            method: GET
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+            status_code: 200
+            return_content: true
+          register: cp_snapshot_list_result
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify CP snapshot list is empty."
+          ansible.builtin.assert:
+            that:
+              - cp_snapshot_list_result.status == 200
+              - cp_snapshot_list_result.json.status == 0
+              - cp_snapshot_list_result.json.payload is defined
+              - cp_snapshot_list_result.json.payload.vdev_id == snapshot_vdev_uuid
+              - cp_snapshot_list_result.json.payload.snapshots is defined
+              - cp_snapshot_list_result.json.payload.snapshots | type_debug == 'list'
+              - cp_snapshot_list_result.json.payload.snapshots | length == 0
+
+            fail_msg: >-
+              CP snapshot list is not empty after deleting
+              all previous snapshots.
+              Response: {{ cp_snapshot_list_result.json }}
+
+            success_msg: >-
+              CP snapshot list is empty for VDEV
+              {{ snapshot_vdev_uuid }}.
+        
+        # ------------------------------------------------------------
+        # 11. Retrieve expected NISDs and VDEV chunk placements.
+        # ------------------------------------------------------------
+
+        - name: "{{ recipe_name }}: Read expected NISD IDs."
+          ansible.builtin.set_fact:
+            snapshot_expected_nisds: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/expected-nisds.txt'
+                ).splitlines()
+              }}
+
+        - name: "{{ recipe_name }}: Read expected chunk placements."
+          ansible.builtin.set_fact:
+            snapshot_expected_chunk_placements: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/expected-chunk-placements.txt'
+                ).splitlines()
+              }}
+
+        - name: "{{ recipe_name }}: Verify placement information exists."
+          ansible.builtin.assert:
+            that:
+              - snapshot_expected_nisds | length > 0
+              - snapshot_expected_chunk_placements | length > 0
+            fail_msg: >-
+              Expected NISD IDs or VDEV chunk placements are missing.
+
+        - name: "{{ recipe_name }}: Print expected NISDs and placements."
+          ansible.builtin.debug:
+            msg:
+              - "Expected NISDs: {{ snapshot_expected_nisds }}"
+              - "Expected placements: {{ snapshot_expected_chunk_placements }}"
+
+        # ------------------------------------------------------------
+        # 12. Verify NISD snapshot metadata after deleting all snapshots.
+        # ------------------------------------------------------------
+
+        - name: "{{ recipe_name }}: Initialize NISD snapshot cleanup results."
+          ansible.builtin.set_fact:
+            nisd_snapshot_cleanup_results: []
+
+        - name: "{{ recipe_name }}: Wait for NISD chunk snapshot cleanup."
+          vars:
+            stage: "wait_for_nisd_snapshot_cleanup"
+            nisd_chunks_response: >-
+              {{
+                lookup(
+                  'niova_ctlrequest',
+                  'lookup',
+                  item,
+                  [nisd_snapshot_stats_path],
+                  'nisd',
+                  lookout_uuid
+                )
+              }}
+            nisd_chunks: >-
+              {{
+                nisd_chunks_response['//nisd_chunks']
+                | default([])
+              }}
+          ansible.builtin.set_fact:
+            current_nisd_vdev_chunks: >-
+              {{
+                (
+                  nisd_chunks
+                  if (nisd_chunks | type_debug == 'list')
+                  else []
+                )
+                | selectattr('vdev-uuid', 'defined')
+                | selectattr(
+                    'vdev-uuid',
+                    'equalto',
+                    snapshot_vdev_uuid | string
+                  )
+                | list
+              }}
+          loop: "{{ snapshot_expected_nisds }}"
+          loop_control:
+            label: "{{ item }}"
+          register: nisd_snapshot_cleanup_poll
+          retries: "{{ nisd_snapshot_cleanup_retries }}"
+          delay: "{{ nisd_snapshot_cleanup_delay }}"
+          until:
+            - >-
+              nisd_snapshot_cleanup_poll.ansible_facts
+              .current_nisd_vdev_chunks | length > 0
+            - >-
+              (
+                nisd_snapshot_cleanup_poll.ansible_facts
+                .current_nisd_vdev_chunks
+                | selectattr('snapshot-info', 'defined')
+                | selectattr('snapshot-info.snapshot-count', 'defined')
+                | selectattr('snapshot-info.highest-snapshot-id', 'defined')
+                | selectattr('snapshot-info.snapshot-count', 'equalto', 0)
+                | selectattr('snapshot-info.highest-snapshot-id', 'equalto', 0)
+                | list
+                | length
+              )
+              ==
+              (
+                nisd_snapshot_cleanup_poll.ansible_facts
+                .current_nisd_vdev_chunks
+                | length
+              )
+
+        - name: "{{ recipe_name }}: Collect NISD snapshot cleanup results."
+          ansible.builtin.set_fact:
+            nisd_snapshot_cleanup_results: >-
+              {{
+                nisd_snapshot_cleanup_results
+                +
+                [{
+                  'nisd_id': item.item,
+                  'chunks': item.ansible_facts.current_nisd_vdev_chunks
+                }]
+              }}
+          loop: "{{ nisd_snapshot_cleanup_poll.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+
+        - name: "{{ recipe_name }}: Print NISD snapshot cleanup results."
+          ansible.builtin.debug:
+            var: nisd_snapshot_cleanup_results
+
+        - name: "{{ recipe_name }}: Verify all expected NISDs were inspected."
+          ansible.builtin.assert:
+            that:
+              - >-
+                nisd_snapshot_cleanup_results
+                | map(attribute='nisd_id')
+                | list
+                | sort
+                ==
+                snapshot_expected_nisds | sort
+            fail_msg: >-
+              Not all expected NISDs were inspected.
+
+        - name: "{{ recipe_name }}: Verify VDEV chunks exist on every NISD."
+          ansible.builtin.assert:
+            that:
+              - item.chunks | length > 0
+            fail_msg: >-
+              No chunks belonging to VDEV {{ snapshot_vdev_uuid }}
+              were found on NISD {{ item.nisd_id }}.
+          loop: "{{ nisd_snapshot_cleanup_results }}"
+          loop_control:
+            label: "{{ item.nisd_id }}"
+
+        - name: "{{ recipe_name }}: Verify chunk snapshot count is zero."
+          ansible.builtin.assert:
+            that:
+              - item.1['snapshot-info'] is defined
+              - item.1['snapshot-info']['snapshot-count'] is defined
+              - item.1['snapshot-info']['highest-snapshot-id'] is defined
+              - item.1['snapshot-info']['snapshot-count'] == 0
+              - item.1['snapshot-info']['highest-snapshot-id'] == 0
+            fail_msg: >-
+              Stale snapshot metadata exists on
+              NISD {{ item.0.nisd_id }},
+              chunk {{ item.1.number | default('unknown') }}.
+              Snapshot info:
+              {{ item.1['snapshot-info'] | default({}) }}
+            success_msg: >-
+              NISD {{ item.0.nisd_id }},
+              chunk {{ item.1.number | default('unknown') }}:
+              snapshot-count=0, highest-snapshot-id=0.
+          loop: >-
+            {{
+              nisd_snapshot_cleanup_results
+              | subelements('chunks')
+            }}
+          loop_control:
+            label: >-
+              NISD={{ item.0.nisd_id }},
+              chunk={{ item.1.number | default('unknown') }}
+
+        - name: "{{ recipe_name }}: Report successful snapshot cleanup."
+          ansible.builtin.debug:
+            msg:
+              - "All previous snapshots have been deleted."
+              - "CP snapshot list is empty."
+              - "All inspected VDEV chunks report snapshot-count=0."
+              - "All inspected VDEV chunks report highest-snapshot-id=0."
+              - "All deletion events have been acknowledged."
+              - "No stale deletion tracking rows remain."
+              - "VDEV chunk placements remain unchanged."
+              - "Live device contains pattern C."
+
+        # ----------------------------------------------------
+        # 13. Phase 2: Recreate S4.
+        #
+        # Write D, create S4, overwrite with E.
+        # Verify S4=D and live=E.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Run snapshot recreation phase."
+          ansible.builtin.command:
+            argv:
+              - bash
+              - "{{ snapshot_test_script }}"
+              - recreate
+          environment: "{{ snapshot_test_env }}"
+          register: recreate_result
+          failed_when: false
+
+        - name: "{{ recipe_name }}: Print recreation output."
+          ansible.builtin.debug:
+            var: recreate_result.stdout_lines
+
+        - name: "{{ recipe_name }}: Print recreation errors."
+          ansible.builtin.debug:
+            var: recreate_result.stderr_lines
+          when: recreate_result.rc != 0
+
+        - name: "{{ recipe_name }}: Assert recreation succeeded."
+          ansible.builtin.assert:
+            that:
+              - recreate_result.rc == 0
+              - "'PASS: snapshot delete all recreate test' in recreate_result.stdout"
+            fail_msg: >-
+              Snapshot recreation phase failed.
+              Logs: {{ snapshot_test_logdir }}
+
+        # ----------------------------------------------------
+        # 14. Read the recreated snapshot ID.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Read recreated snapshot ID."
+          ansible.builtin.set_fact:
+            snapshot_s4_id: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/s4-id.txt'
+                ) | trim | int
+              }}
+
+        - name: "{{ recipe_name }}: Login to Control Plane again."
+          ansible.builtin.set_fact:
+            snapshot_login_result: >-
+              {{
+                lookup(
+                  'tidb_api',
+                  'login',
+                  base_url=api_base_url,
+                  username=cp_username,
+                  password=cp_password
+                )
+              }}
+          no_log: true
+
+        # ----------------------------------------------------
+        # 15. Verify S4 is applied in CP.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Lookup recreated snapshot S4."
+          ansible.builtin.set_fact:
+            snapshot_s4_info: >-
+              {{
+                lookup(
+                  'tidb_api',
+                  'get_snapshot',
+                  base_url=api_base_url,
+                  token=snapshot_login_result.access_token,
+                  params={
+                    'vdev_id': snapshot_vdev_uuid,
+                    'name': snapshot_s4_name
+                  }
+                )
+              }}
+
+        - name: "{{ recipe_name }}: Verify recreated snapshot S4."
+          ansible.builtin.assert:
+            that:
+              - snapshot_s4_info.status_code | int == 200
+              - snapshot_s4_info.state == "applied"
+              - snapshot_s4_info.snapshot_id | int == snapshot_s4_id | int
+              - snapshot_s4_info.vdev_id == snapshot_vdev_uuid
+              - snapshot_s4_info.snapshot_name == snapshot_s4_name
+            fail_msg: >-
+              Recreated snapshot S4 is not in the expected state.
+              Response: {{ snapshot_s4_info }}
+
+        # ------------------------------------------------------------
+        # Verify only S4 exists in the CP snapshot list.
+        # ------------------------------------------------------------
+
+        - name: "{{ recipe_name }}: Retrieve CP snapshot list after recreation."
+          ansible.builtin.uri:
+            url: >-
+              {{ api_base_url }}/api/snapshot/list?vdev_id={{ snapshot_vdev_uuid }}
+            method: GET
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+            status_code: 200
+            return_content: true
+          register: cp_snapshot_list_after_recreate
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify only S4 exists in CP."
+          ansible.builtin.assert:
+            that:
+              - cp_snapshot_list_after_recreate.status == 200
+              - cp_snapshot_list_after_recreate.json.status == 0
+              - cp_snapshot_list_after_recreate.json.payload is defined
+              - cp_snapshot_list_after_recreate.json.payload.vdev_id == snapshot_vdev_uuid
+              - cp_snapshot_list_after_recreate.json.payload.snapshots is defined
+              - cp_snapshot_list_after_recreate.json.payload.snapshots | type_debug == 'list'
+              - cp_snapshot_list_after_recreate.json.payload.snapshots | length == 1
+              - >-
+                cp_snapshot_list_after_recreate.json.payload.snapshots[0]
+                .snapshot_id | int == snapshot_s4_id | int
+              - >-
+                cp_snapshot_list_after_recreate.json.payload.snapshots[0]
+                .snapshot_name == snapshot_s4_name
+              - >-
+                cp_snapshot_list_after_recreate.json.payload.snapshots[0]
+                .state == 'applied'
+              - >-
+                cp_snapshot_list_after_recreate.json.payload.snapshots[0]
+                .vdev_id == snapshot_vdev_uuid
+            fail_msg: >-
+              Unexpected CP snapshot list after recreating S4.
+              Response: {{ cp_snapshot_list_after_recreate.json }}
+            success_msg: >-
+              Only recreated snapshot S4 exists in CP.
+
+        # ------------------------------------------------------------
+        # Verify NISD snapshot metadata after recreating S4.
+        # ------------------------------------------------------------
+
+        - name: "{{ recipe_name }}: Initialize NISD recreation results."
+          ansible.builtin.set_fact:
+            nisd_snapshot_recreation_results: []
+
+        - name: "{{ recipe_name }}: Fetch NISD snapshot statistics after recreation."
+          vars:
+            stage: "verify_nisd_snapshot_recreation"
+            nisd_chunks_response: >-
+              {{
+                lookup(
+                  'niova_ctlrequest',
+                  'lookup',
+                  item,
+                  [nisd_snapshot_stats_path],
+                  'nisd',
+                  lookout_uuid
+                )
+              }}
+            nisd_chunks: >-
+              {{
+                nisd_chunks_response['//nisd_chunks']
+                | default([])
+              }}
+          ansible.builtin.set_fact:
+            current_nisd_vdev_chunks: >-
+              {{
+                (
+                  nisd_chunks
+                  if (nisd_chunks | type_debug == 'list')
+                  else []
+                )
+                | selectattr('vdev-uuid', 'defined')
+                | selectattr(
+                    'vdev-uuid',
+                    'equalto',
+                    snapshot_vdev_uuid | string
+                  )
+                | list
+              }}
+          loop: "{{ snapshot_expected_nisds }}"
+          loop_control:
+            label: "{{ item }}"
+          register: nisd_snapshot_recreation_poll
+          retries: "{{ nisd_snapshot_cleanup_retries }}"
+          delay: "{{ nisd_snapshot_cleanup_delay }}"
+          until:
+            - >-
+              nisd_snapshot_recreation_poll.ansible_facts
+              .current_nisd_vdev_chunks | length > 0
+            - >-
+              (
+                nisd_snapshot_recreation_poll.ansible_facts
+                .current_nisd_vdev_chunks
+                | selectattr('snapshot-info', 'defined')
+                | selectattr('snapshot-info.snapshot-count', 'defined')
+                | selectattr('snapshot-info.highest-snapshot-id', 'defined')
+                | selectattr('snapshot-info.snapshot-count', 'equalto', 1)
+                | selectattr(
+                    'snapshot-info.highest-snapshot-id',
+                    'equalto',
+                    snapshot_s4_id | int
+                  )
+                | list
+                | length
+              )
+              ==
+              (
+                nisd_snapshot_recreation_poll.ansible_facts
+                .current_nisd_vdev_chunks
+                | length
+              )
+
+        - name: "{{ recipe_name }}: Collect NISD snapshot recreation results."
+          ansible.builtin.set_fact:
+            nisd_snapshot_recreation_results: >-
+              {{
+                nisd_snapshot_recreation_results
+                +
+                [{
+                  'nisd_id': item.item,
+                  'chunks': item.ansible_facts.current_nisd_vdev_chunks
+                }]
+              }}
+          loop: "{{ nisd_snapshot_recreation_poll.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+
+        - name: "{{ recipe_name }}: Print NISD snapshot recreation results."
+          ansible.builtin.debug:
+            var: nisd_snapshot_recreation_results
+
+        - name: "{{ recipe_name }}: Verify recreated NISD snapshot metadata."
+          ansible.builtin.assert:
+            that:
+              - item.1['snapshot-info'] is defined
+              - item.1['snapshot-info']['snapshot-count'] == 1
+              - >-
+                item.1['snapshot-info']['highest-snapshot-id']
+                == snapshot_s4_id | int
+            fail_msg: >-
+              Unexpected snapshot metadata after recreating S4.
+              NISD: {{ item.0.nisd_id }}
+              Chunk: {{ item.1.number | default('unknown') }}
+              Expected snapshot count: 1
+              Expected highest snapshot ID: {{ snapshot_s4_id }}
+              Actual snapshot info:
+              {{ item.1['snapshot-info'] | default({}) }}
+            success_msg: >-
+              NISD {{ item.0.nisd_id }},
+              chunk {{ item.1.number | default('unknown') }}:
+              snapshot-count=1,
+              highest-snapshot-id={{ snapshot_s4_id }}.
+          loop: >-
+            {{
+              nisd_snapshot_recreation_results
+              | subelements('chunks')
+            }}
+          loop_control:
+            label: >-
+              NISD={{ item.0.nisd_id }},
+              chunk={{ item.1.number | default('unknown') }}
+
+        # ----------------------------------------------------
+        # 16. Report successful test execution.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Report successful verification."
+          ansible.builtin.debug:
+            msg:
+              - "SNAP-06: Delete all snapshots and recreate PASSED"
+              - "vdev={{ snapshot_vdev_uuid }}"
+              - "deleted_s1_id={{ snapshot_s1_id }}"
+              - "deleted_s2_id={{ snapshot_s2_id }}"
+              - "deleted_s3_id={{ snapshot_s3_id }}"
+              - "CP snapshot list before recreation=empty"
+              - "NISD snapshot count before recreation=0"
+              - "All deletion events acknowledged"
+              - "No stale deletion metadata"
+              - "recreated_snapshot={{ snapshot_s4_name }}"
+              - "recreated_snapshot_id={{ snapshot_s4_id }}"
+              - "recreated_snapshot_state={{ snapshot_s4_info.state }}"
+              - "S4 data=D"
+              - "Live RW data=E"
+              - "logs={{ snapshot_test_logdir }}"
+
+      always:
+
+        # ----------------------------------------------------
+        # Cleanup remaining snapshots.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Delete remaining test snapshots."
+          ansible.builtin.command:
+            argv:
+              - sudo
+              - -E
+              - "{{ niova_snapshot_bin }}"
+              - --vdev
+              - "{{ snapshot_vdev_uuid | default('') }}"
+              - --op
+              - delete
+              - --snapshot-name
+              - "{{ item }}"
+          environment: "{{ snapshot_cli_env }}"
+          loop:
+            - "{{ snapshot_s1_name }}"
+            - "{{ snapshot_s2_name }}"
+            - "{{ snapshot_s3_name }}"
+            - "{{ snapshot_s4_name }}"
+          register: snapshot_cleanup_result
+          changed_when: snapshot_cleanup_result.rc == 0
+          failed_when: false
+          when:
+            - snapshot_vdev_uuid is defined
+            - snapshot_vdev_uuid | length > 0
+
+        # ----------------------------------------------------
+        # Stop the CP and TiDB environment.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Stop mdsvc-api and TiDB stack."
+          ansible.builtin.set_fact:
+            teardown_status: >-
+              {{ lookup('tidb_setup', 'docker_teardown') }}
+          failed_when: false

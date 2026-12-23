@@ -1,0 +1,800 @@
+---
+# SNAP-08: Multiple readers of the same snapshot.
+#
+# Verify that multiple independent RO clients can mount
+# the same snapshot and that stopping one client or
+# overwriting live data does not affect the other.
+
+- import_playbook: tidb_snapshot_setup.yml
+  vars:
+    snapshot_enable_cp_event_handler: 1
+
+- name: "tidb_snapshot_multiple_ro_clients.yml"
+  hosts: localhost
+  connection: local
+
+  vars:
+    recipe_name: "tidb_snapshot_multiple_ro_clients"
+
+    api_base_url: "http://localhost:8081"
+    cp_username: "admin"
+    cp_password: "admin"
+
+    holon_repo: "{{ playbook_dir }}/.."
+
+    snapshot_test_script: >-
+      {{ holon_repo }}/scripts/snapshot-multiple-ro-clients.sh
+
+    snapshot_test_helpers: >-
+      {{ holon_repo }}/scripts/snapshot_helper.sh
+
+    niova_snapshot_bin: >-
+      {{
+        (lookup('env', 'NIOVA_BIN_PATH') ~ '/bin/niova/niova-snapshot')
+        if lookup('env', 'NIOVA_BIN_PATH')
+        else 'niova-snapshot'
+      }}
+
+    niova_ublk_bin: >-
+      {{
+        (lookup('env', 'NIOVA_BIN_PATH') ~ '/bin/niova-ublk')
+        if lookup('env', 'NIOVA_BIN_PATH')
+        else 'niova-ublk'
+      }}
+
+    gossip_path: >-
+      {{ lookup('env', 'NIOVA_WORKSPACE') }}/mdsvc-tidb/configs/gossipNodes
+
+    snapshot_s1_name: "multiple-ro-s1"
+
+    snapshot_timeout: 30
+    snapshot_ublk_timeout: 30
+    snapshot_delete_timeout: 90
+    snapshot_io_timeout: 60
+
+    lookout_uuid: ""
+
+    ncp_event_ping_key: "/ncp_event/ping_enabled"
+
+    snapshot_cli_env:
+      NIOVA_GOSSIP_PATH: "{{ gossip_path }}"
+      NIOVA_GOSSIP_KEY: "dummy"
+
+      NIOVA_BLOCK_CP_AUTH_USERNAME: "{{ cp_username }}"
+      NIOVA_BLOCK_CP_AUTH_SECRET: "{{ cp_password }}"
+
+      NIOVA_BLOCK_MDSVC_GET_CHUNKS_LIMIT: "256"
+      NIOVA_BLOCK_PROXY_TAG: "mdsvc-tidb"
+      NIOVA_BLOCK_UBLK_UNIFIED: "0"
+
+  tasks:
+    - block:
+
+        # ----------------------------------------------------
+        # 1. Prepare snapshot test environment.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Build test log directory."
+          ansible.builtin.set_fact:
+            snapshot_test_logdir: >-
+              {{ ClusterParams.base_dir }}/{{ ClusterParams.raft_uuid }}/snapshot-multiple-ro-clients
+
+        - name: "{{ recipe_name }}: Verify snapshot test script exists."
+          ansible.builtin.stat:
+            path: "{{ snapshot_test_script }}"
+          register: snapshot_script_stat
+
+        - name: "{{ recipe_name }}: Verify snapshot helper exists."
+          ansible.builtin.stat:
+            path: "{{ snapshot_test_helpers }}"
+          register: snapshot_helper_stat
+
+        - name: "{{ recipe_name }}: Assert snapshot test files exist."
+          ansible.builtin.assert:
+            that:
+              - snapshot_script_stat.stat.exists
+              - snapshot_helper_stat.stat.exists
+
+            fail_msg: >-
+              Snapshot test script or helper is missing.
+
+        - name: "{{ recipe_name }}: Verify niova-snapshot exists."
+          ansible.builtin.stat:
+            path: "{{ niova_snapshot_bin }}"
+          register: snapshot_cli_stat
+          when: "'/' in niova_snapshot_bin"
+
+        - name: "{{ recipe_name }}: Assert snapshot CLI is executable."
+          ansible.builtin.assert:
+            that:
+              - snapshot_cli_stat.stat.exists
+              - snapshot_cli_stat.stat.executable
+
+            fail_msg: >-
+              niova-snapshot not found or not executable:
+              {{ niova_snapshot_bin }}
+
+          when: "'/' in niova_snapshot_bin"
+
+        # ----------------------------------------------------
+        # 2. Verify common snapshot setup results.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Verify snapshot setup."
+          ansible.builtin.assert:
+            that:
+              - snapshot_login_result is defined
+              - snapshot_login_result.access_token is defined
+              - snapshot_login_result.access_token | length > 0
+
+              - snapshot_vdev_uuid is defined
+              - snapshot_vdev_uuid | length > 0
+
+              - snapshot_nisd_uuid is defined
+              - snapshot_nisd_uuid | length > 0
+
+              - snapshot_live_device is defined
+              - snapshot_live_device | length > 0
+
+            fail_msg: >-
+              Snapshot setup did not provide the required values.
+
+        - name: "{{ recipe_name }}: Verify live block device."
+          ansible.builtin.stat:
+            path: "{{ snapshot_live_device }}"
+          register: live_device_stat
+
+        - name: "{{ recipe_name }}: Assert live block device is ready."
+          ansible.builtin.assert:
+            that:
+              - live_device_stat.stat.exists
+              - live_device_stat.stat.isblk | default(false)
+
+            fail_msg: >-
+              Live ublk device is not ready:
+              {{ snapshot_live_device }}
+
+        # ----------------------------------------------------
+        # 3. Wait for NISD asynchronous event handler.
+        #
+        # Required for snapshot deletion acknowledgements.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Wait for async-event ping."
+          vars:
+            stage: "wait_for_async_event_ping"
+
+            ping_state: >-
+              {{
+                lookup(
+                  'niova_ctlrequest',
+                  'lookup',
+                  snapshot_nisd_uuid,
+                  ncp_event_ping_key,
+                  'nisd',
+                  lookout_uuid
+                )
+              }}
+
+          ansible.builtin.debug:
+            msg: "NCP event ping state: {{ ping_state }}"
+
+          register: ping_enabled_result
+
+          retries: 45
+          delay: 1
+
+          until: >-
+            (
+              lookup(
+                'niova_ctlrequest',
+                'lookup',
+                snapshot_nisd_uuid,
+                ncp_event_ping_key,
+                'nisd',
+                lookout_uuid
+              )['/ncp_event/ping_enabled']
+              | string | lower
+            ) in ['1', 'true']
+
+        # ----------------------------------------------------
+        # 4. Refresh CP authentication.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Login to Control Plane."
+          ansible.builtin.set_fact:
+            snapshot_login_result: >-
+              {{
+                lookup(
+                  'tidb_api',
+                  'login',
+                  base_url=api_base_url,
+                  username=cp_username,
+                  password=cp_password
+                )
+              }}
+          no_log: true
+
+        # ----------------------------------------------------
+        # 5. Verify initial snapshot list is empty.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Retrieve initial CP snapshot list."
+          ansible.builtin.uri:
+            url: >-
+              {{ api_base_url }}/api/snapshot/list?vdev_id={{ snapshot_vdev_uuid }}
+
+            method: GET
+
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+
+            status_code: 200
+            return_content: true
+
+          register: initial_snapshot_list
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify initial snapshot list."
+          ansible.builtin.assert:
+            that:
+              - initial_snapshot_list.status == 200
+              - initial_snapshot_list.json.status == 0
+
+              - initial_snapshot_list.json.payload is defined
+
+              - >-
+                initial_snapshot_list.json.payload.vdev_id
+                == snapshot_vdev_uuid
+
+              - >-
+                initial_snapshot_list.json.payload.snapshots
+                is defined
+
+              - >-
+                initial_snapshot_list.json.payload.snapshots
+                | type_debug == 'list'
+
+              - >-
+                initial_snapshot_list.json.payload.snapshots
+                | length == 0
+
+            fail_msg: >-
+              Expected a fresh VDEV without snapshots.
+              Response: {{ initial_snapshot_list.json }}
+
+        # ----------------------------------------------------
+        # 6. Run multiple RO clients test.
+        #
+        # The shell script performs:
+        #   - Write A and create S1.
+        #   - Overwrite live with B.
+        #   - Mount S1 through C1 and C2.
+        #   - Verify both clients independently return A.
+        #   - Stop C1 and verify C2 continues to return A.
+        #   - Overwrite live with C.
+        #   - Verify C2 still returns A.
+        #   - Stop C2 and delete S1.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Run multiple RO clients test."
+          ansible.builtin.command:
+            argv:
+              - bash
+              - "{{ snapshot_test_script }}"
+
+          environment: >-
+            {{
+              snapshot_cli_env | combine({
+                'VDEV_UUID': snapshot_vdev_uuid,
+                'LIVE_DEVICE': snapshot_live_device,
+
+                'SNAPSHOT_S1': snapshot_s1_name,
+
+                'NIOVA_SNAPSHOT': niova_snapshot_bin,
+                'NIOVA_UBLK': niova_ublk_bin,
+
+                'SNAPSHOT_TEST_HELPERS': snapshot_test_helpers,
+
+                'MDSVC_API_URL': api_base_url,
+                'INTEGRATION_ADMIN_USERNAME': cp_username,
+                'INTEGRATION_ADMIN_PASSWORD': cp_password,
+
+                'TEST_LOGDIR': snapshot_test_logdir,
+
+                'SNAPSHOT_TIMEOUT': snapshot_timeout | string,
+                'UBLK_TIMEOUT': snapshot_ublk_timeout | string,
+                'DELETE_TIMEOUT': snapshot_delete_timeout | string,
+                'IO_TIMEOUT': snapshot_io_timeout | string
+              })
+            }}
+
+          register: snapshot_test_result
+          failed_when: false
+
+        - name: "{{ recipe_name }}: Print snapshot test output."
+          ansible.builtin.debug:
+            var: snapshot_test_result.stdout_lines
+
+        - name: "{{ recipe_name }}: Print snapshot test errors."
+          ansible.builtin.debug:
+            var: snapshot_test_result.stderr_lines
+          when: snapshot_test_result.rc != 0
+
+        - name: "{{ recipe_name }}: Assert multiple RO clients test succeeded."
+          ansible.builtin.assert:
+            that:
+              - snapshot_test_result.rc == 0
+
+              - >-
+                'PASS: snapshot multiple RO clients test'
+                in snapshot_test_result.stdout
+
+            fail_msg: >-
+              Multiple RO clients test failed.
+              Logs: {{ snapshot_test_logdir }}
+
+        # ----------------------------------------------------
+        # 7. Retrieve snapshot and client identities.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Read snapshot ID and RO client information."
+          ansible.builtin.set_fact:
+            snapshot_s1_id: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/s1-id.txt'
+                ) | trim | int
+              }}
+
+            snapshot_c1_uuid: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/C1-uuid.txt'
+                ) | trim
+              }}
+
+            snapshot_c2_uuid: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/C2-uuid.txt'
+                ) | trim
+              }}
+
+            snapshot_c1_pid: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/C1-pid.txt'
+                ) | trim | int
+              }}
+
+            snapshot_c2_pid: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/C2-pid.txt'
+                ) | trim | int
+              }}
+
+            snapshot_c1_device: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/C1-device.txt'
+                ) | trim
+              }}
+
+            snapshot_c2_device: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/C2-device.txt'
+                ) | trim
+              }}
+
+        # ----------------------------------------------------
+        # 8. Verify independent RO client identities.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Verify independent RO clients."
+          ansible.builtin.assert:
+            that:
+              - snapshot_s1_id | int > 0
+
+              - snapshot_c1_uuid | length > 0
+              - snapshot_c2_uuid | length > 0
+              - snapshot_c1_uuid != snapshot_c2_uuid
+
+              - snapshot_c1_pid | int > 0
+              - snapshot_c2_pid | int > 0
+              - snapshot_c1_pid != snapshot_c2_pid
+
+              - snapshot_c1_device | length > 0
+              - snapshot_c2_device | length > 0
+              - snapshot_c1_device != snapshot_c2_device
+
+              - snapshot_c1_device != snapshot_live_device
+              - snapshot_c2_device != snapshot_live_device
+
+            fail_msg: >-
+              RO clients were not independently mounted.
+
+              C1 UUID: {{ snapshot_c1_uuid }}
+              C1 PID: {{ snapshot_c1_pid }}
+              C1 device: {{ snapshot_c1_device }}
+
+              C2 UUID: {{ snapshot_c2_uuid }}
+              C2 PID: {{ snapshot_c2_pid }}
+              C2 device: {{ snapshot_c2_device }}
+
+            success_msg: >-
+              C1 and C2 used different UUIDs,
+              processes and block devices.
+
+        # ----------------------------------------------------
+        # 9. Verify both snapshot devices are removed.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Verify RO devices were removed."
+          ansible.builtin.stat:
+            path: "{{ item }}"
+          loop:
+            - "{{ snapshot_c1_device }}"
+            - "{{ snapshot_c2_device }}"
+          register: snapshot_ro_device_status
+
+        - name: "{{ recipe_name }}: Assert RO devices no longer exist."
+          ansible.builtin.assert:
+            that:
+              - not item.stat.exists
+
+            fail_msg: >-
+              Snapshot device {{ item.item }} still exists
+              after its client was stopped.
+
+          loop: "{{ snapshot_ro_device_status.results }}"
+
+          loop_control:
+            label: "{{ item.item }}"
+
+        # ----------------------------------------------------
+        # 10. Refresh CP authentication.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Refresh CP access token."
+          ansible.builtin.set_fact:
+            snapshot_login_result: >-
+              {{
+                lookup(
+                  'tidb_api',
+                  'login',
+                  base_url=api_base_url,
+                  username=cp_username,
+                  password=cp_password
+                )
+              }}
+          no_log: true
+
+        # ----------------------------------------------------
+        # 11. Verify snapshot deletion by ID.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Lookup deleted snapshot by ID."
+          ansible.builtin.uri:
+            url: >-
+              {{ api_base_url }}/api/snapshot?vdev_id={{ snapshot_vdev_uuid }}&snapshot_id={{ snapshot_s1_id }}
+
+            method: GET
+
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+
+            status_code: 404
+            return_content: true
+
+          register: deleted_snapshot_by_id
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify deleted snapshot ID response."
+          ansible.builtin.assert:
+            that:
+              - deleted_snapshot_by_id.status == 404
+              - deleted_snapshot_by_id.json.status == 300
+
+            fail_msg: >-
+              Deleted snapshot ID is still accessible.
+
+        # ----------------------------------------------------
+        # 12. Verify snapshot deletion by name.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Lookup deleted snapshot by name."
+          ansible.builtin.uri:
+            url: >-
+              {{ api_base_url }}/api/snapshot?vdev_id={{ snapshot_vdev_uuid }}&name={{ snapshot_s1_name | urlencode }}
+
+            method: GET
+
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+
+            status_code: 404
+            return_content: true
+
+          register: deleted_snapshot_by_name
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify deleted snapshot name response."
+          ansible.builtin.assert:
+            that:
+              - deleted_snapshot_by_name.status == 404
+              - deleted_snapshot_by_name.json.status == 300
+
+            fail_msg: >-
+              Deleted snapshot name is still accessible.
+
+        # ----------------------------------------------------
+        # 13. Verify complete asynchronous deletion.
+        #
+        # A normal snapshot lookup can return 404 while
+        # the snapshot is still in the deleting state.
+        #
+        # The list endpoint must return an empty array.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Retrieve final CP snapshot list."
+          ansible.builtin.uri:
+            url: >-
+              {{ api_base_url }}/api/snapshot/list?vdev_id={{ snapshot_vdev_uuid }}
+
+            method: GET
+
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+
+            status_code: 200
+            return_content: true
+
+          register: final_snapshot_list
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify final snapshot list is empty."
+          ansible.builtin.assert:
+            that:
+              - final_snapshot_list.status == 200
+              - final_snapshot_list.json.status == 0
+
+              - final_snapshot_list.json.payload is defined
+
+              - >-
+                final_snapshot_list.json.payload.vdev_id
+                == snapshot_vdev_uuid
+
+              - >-
+                final_snapshot_list.json.payload.snapshots
+                is defined
+
+              - >-
+                final_snapshot_list.json.payload.snapshots
+                | type_debug == 'list'
+
+              - >-
+                final_snapshot_list.json.payload.snapshots
+                | length == 0
+
+            fail_msg: >-
+              Snapshot deletion did not complete.
+              Response: {{ final_snapshot_list.json }}
+
+            success_msg: >-
+              S1 has been completely removed from
+              the CP snapshot list.
+
+        # ----------------------------------------------------
+        # 14. Verify NISD snapshot metadata was cleared.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Wait for NISD snapshot metadata cleanup."
+          vars:
+            stage: "verify_nisd_snapshot_cleanup"
+
+            nisd_chunks_response: >-
+              {{
+                lookup(
+                  'niova_ctlrequest',
+                  'lookup',
+                  snapshot_nisd_uuid,
+                  ['/nisd_chunks'],
+                  'nisd',
+                  lookout_uuid
+                )
+              }}
+
+            nisd_chunks: >-
+              {{
+                nisd_chunks_response['//nisd_chunks']
+                | default([])
+              }}
+
+          ansible.builtin.set_fact:
+            matching_vdev_chunks: >-
+              {{
+                (
+                  nisd_chunks
+                  if (nisd_chunks | type_debug == 'list')
+                  else []
+                )
+                | selectattr('vdev-uuid', 'defined')
+                | selectattr(
+                    'vdev-uuid',
+                    'equalto',
+                    snapshot_vdev_uuid | string
+                  )
+                | list
+              }}
+
+          register: nisd_snapshot_cleanup_result
+
+          retries: 45
+          delay: 1
+
+          until:
+            - >-
+              nisd_snapshot_cleanup_result.ansible_facts
+              .matching_vdev_chunks | length > 0
+
+            - >-
+              (
+                nisd_snapshot_cleanup_result.ansible_facts
+                .matching_vdev_chunks
+                | selectattr('snapshot-info', 'defined')
+                | selectattr('snapshot-info.snapshot-count', 'defined')
+                | selectattr('snapshot-info.highest-snapshot-id', 'defined')
+                | selectattr('snapshot-info.snapshot-count', 'equalto', 0)
+                | selectattr('snapshot-info.highest-snapshot-id', 'equalto', 0)
+                | list
+                | length
+              )
+              ==
+              (
+                nisd_snapshot_cleanup_result.ansible_facts
+                .matching_vdev_chunks
+                | length
+              )
+
+        - name: "{{ recipe_name }}: Verify NISD snapshot statistics."
+          ansible.builtin.assert:
+            that:
+              - item['snapshot-info'] is defined
+
+              - >-
+                item['snapshot-info']['snapshot-count'] == 0
+
+              - >-
+                item['snapshot-info']['highest-snapshot-id'] == 0
+
+            fail_msg: >-
+              Stale snapshot metadata remains on
+              NISD {{ snapshot_nisd_uuid }},
+              chunk {{ item.number | default('unknown') }}.
+
+              Snapshot info:
+              {{ item['snapshot-info'] | default({}) }}
+
+          loop: "{{ matching_vdev_chunks }}"
+
+          loop_control:
+            label: "{{ item.number | default('unknown') }}"
+
+        # ----------------------------------------------------
+        # 15. Verify the live RW device remains available.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Verify final live block device."
+          ansible.builtin.stat:
+            path: "{{ snapshot_live_device }}"
+          register: final_live_device
+
+        - name: "{{ recipe_name }}: Assert live device remains available."
+          ansible.builtin.assert:
+            that:
+              - final_live_device.stat.exists
+              - final_live_device.stat.isblk | default(false)
+
+            fail_msg: >-
+              Live device disappeared during the
+              multiple RO clients test.
+
+        # ----------------------------------------------------
+        # 16. Report successful execution.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Report successful verification."
+          ansible.builtin.debug:
+            msg:
+              - "SNAP-08: Multiple RO clients test PASSED"
+
+              - "vdev={{ snapshot_vdev_uuid }}"
+              - "snapshot={{ snapshot_s1_name }}"
+              - "snapshot_id={{ snapshot_s1_id }}"
+
+              - "live_device={{ snapshot_live_device }}"
+
+              - "C1 UUID={{ snapshot_c1_uuid }}"
+              - "C1 PID={{ snapshot_c1_pid }}"
+              - "C1 device={{ snapshot_c1_device }}"
+
+              - "C2 UUID={{ snapshot_c2_uuid }}"
+              - "C2 PID={{ snapshot_c2_pid }}"
+              - "C2 device={{ snapshot_c2_device }}"
+
+              - "C1 and C2 mounted independently"
+              - "Both RO clients returned pattern A"
+              - "Simultaneous reads succeeded"
+              - "C1 successfully unmounted"
+              - "C2 remained active after C1 unmount"
+              - "C2 returned A after live overwrite with C"
+              - "C2 successfully unmounted"
+
+              - "Both RO devices removed"
+              - "Snapshot deletion completed"
+              - "CP snapshot list is empty"
+              - "Inspected NISD snapshot counts are zero"
+              - "NISD highest snapshot IDs are zero"
+              - "Final live data contains C"
+
+              - "logs={{ snapshot_test_logdir }}"
+
+      always:
+
+        # ----------------------------------------------------
+        # Cleanup remaining snapshot on test failure.
+        #
+        # The shell EXIT trap attempts to stop both RO clients
+        # before this cleanup task runs.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Delete remaining test snapshot."
+          ansible.builtin.command:
+            argv:
+              - sudo
+              - -E
+              - timeout
+              - --kill-after=5s
+              - "90s"
+              - "{{ niova_snapshot_bin }}"
+              - --vdev
+              - "{{ snapshot_vdev_uuid | default('') }}"
+              - --op
+              - delete
+              - --snapshot-name
+              - "{{ snapshot_s1_name }}"
+
+          environment: "{{ snapshot_cli_env }}"
+
+          register: snapshot_cleanup_result
+
+          changed_when: snapshot_cleanup_result.rc == 0
+          failed_when: false
+
+          when:
+            - snapshot_vdev_uuid is defined
+            - snapshot_vdev_uuid | length > 0
+            - >-
+              snapshot_test_result is not defined
+              or (snapshot_test_result.rc | default(1)) != 0
+
+        # ----------------------------------------------------
+        # Stop mdsvc-api and TiDB.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Stop mdsvc-api and TiDB stack."
+          ansible.builtin.set_fact:
+            teardown_status: >-
+              {{ lookup('tidb_setup', 'docker_teardown') }}
+
+          failed_when: false

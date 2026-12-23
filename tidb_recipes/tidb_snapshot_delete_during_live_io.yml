@@ -1,0 +1,265 @@
+---
+# Delete S1 and S2 during live fio writes; verify retained S3 and live data.
+- import_playbook: tidb_snapshot_setup.yml
+  vars:
+    snapshot_enable_cp_event_handler: 1
+
+- name: "tidb_snapshot_delete_during_live_io.yml"
+  hosts: localhost
+  connection: local
+  vars:
+    recipe_name: tidb_snapshot_delete_during_live_io
+    api_base_url: "http://localhost:8081"
+    cp_username: admin
+    cp_password: admin
+    holon_repo: "{{ playbook_dir }}/.."
+    snapshot_test_script: "{{ holon_repo }}/scripts/snapshot-delete-during-live-io.sh"
+    snapshot_test_helpers: "{{ holon_repo }}/scripts/snapshot_helper.sh"
+    niova_snapshot_bin: >-
+      {{ (lookup('env', 'NIOVA_BIN_PATH') ~ '/bin/niova/niova-snapshot')
+         if lookup('env', 'NIOVA_BIN_PATH') else 'niova-snapshot' }}
+    niova_ublk_bin: >-
+      {{ (lookup('env', 'NIOVA_BIN_PATH') ~ '/bin/niova-ublk')
+         if lookup('env', 'NIOVA_BIN_PATH') else 'niova-ublk' }}
+    gossip_path: "{{ lookup('env', 'NIOVA_WORKSPACE') }}/mdsvc-tidb/configs/gossipNodes"
+    snapshot_s1_name: live-io-s1
+    snapshot_s2_name: live-io-s2
+    snapshot_s3_name: live-io-s3
+    fio_runtime: 240
+    fio_rate_iops: 2000
+    snapshot_timeout: 30
+    snapshot_ublk_timeout: 30
+    snapshot_delete_timeout: 90
+    snapshot_io_timeout: 90
+    lookout_uuid: ""
+    ncp_event_ping_key: "/ncp_event/ping_enabled"
+    snapshot_cli_env:
+      NIOVA_GOSSIP_PATH: "{{ gossip_path }}"
+      NIOVA_GOSSIP_KEY: dummy
+      NIOVA_BLOCK_CP_AUTH_USERNAME: "{{ cp_username }}"
+      NIOVA_BLOCK_CP_AUTH_SECRET: "{{ cp_password }}"
+      NIOVA_BLOCK_MDSVC_GET_CHUNKS_LIMIT: "256"
+      NIOVA_BLOCK_PROXY_TAG: mdsvc-tidb
+      NIOVA_BLOCK_UBLK_UNIFIED: "0"
+
+  tasks:
+    - block:
+        - name: "{{ recipe_name }}: Build test log directory."
+          ansible.builtin.set_fact:
+            snapshot_test_logdir: >-
+              {{ ClusterParams.base_dir }}/{{ ClusterParams.raft_uuid }}/snapshot-delete-during-live-io
+
+        - name: "{{ recipe_name }}: Verify common setup."
+          ansible.builtin.assert:
+            that:
+              - snapshot_vdev_uuid is defined
+              - snapshot_vdev_uuid | length > 0
+              - snapshot_nisd_uuid is defined
+              - snapshot_nisd_uuid | length > 0
+              - snapshot_live_device is defined
+              - snapshot_live_device | length > 0
+
+        - name: "{{ recipe_name }}: Wait for NISD event handler."
+          vars:
+            stage: wait_for_async_event_ping
+          ansible.builtin.set_fact:
+            ping_state: >-
+              {{ lookup('niova_ctlrequest', 'lookup', snapshot_nisd_uuid,
+                        ncp_event_ping_key, 'nisd', lookout_uuid) }}
+          register: ping_result
+          retries: 45
+          delay: 1
+          until: >-
+            (ping_result.ansible_facts.ping_state['/ncp_event/ping_enabled']
+             | default('') | string | lower) in ['1', 'true']
+
+        - name: "{{ recipe_name }}: Run snapshot deletion during live I/O."
+          ansible.builtin.command:
+            argv:
+              - bash
+              - "{{ snapshot_test_script }}"
+          environment: >-
+            {{ snapshot_cli_env | combine({
+              'VDEV_UUID': snapshot_vdev_uuid,
+              'LIVE_DEVICE': snapshot_live_device,
+              'SNAPSHOT_S1': snapshot_s1_name,
+              'SNAPSHOT_S2': snapshot_s2_name,
+              'SNAPSHOT_S3': snapshot_s3_name,
+              'NIOVA_SNAPSHOT': niova_snapshot_bin,
+              'NIOVA_UBLK': niova_ublk_bin,
+              'SNAPSHOT_TEST_HELPERS': snapshot_test_helpers,
+              'MDSVC_API_URL': api_base_url,
+              'INTEGRATION_ADMIN_USERNAME': cp_username,
+              'INTEGRATION_ADMIN_PASSWORD': cp_password,
+              'TEST_LOGDIR': snapshot_test_logdir,
+              'MYSQL_HOST': ClusterParams.mysql_host | default('127.0.0.1'),
+              'MYSQL_PORT': ClusterParams.mysql_port | default(4000) | string,
+              'MYSQL_USER': ClusterParams.mysql_user | default('root'),
+              'MYSQL_PWD': ClusterParams.mysql_password | default(''),
+              'FIO_RUNTIME': fio_runtime | string,
+              'FIO_RATE_IOPS': fio_rate_iops | string,
+              'SNAPSHOT_TIMEOUT': snapshot_timeout | string,
+              'UBLK_TIMEOUT': snapshot_ublk_timeout | string,
+              'DELETE_TIMEOUT': snapshot_delete_timeout | string,
+              'IO_TIMEOUT': snapshot_io_timeout | string
+            }) }}
+          register: snapshot_test_result
+          failed_when: false
+
+        - name: "{{ recipe_name }}: Print test output."
+          ansible.builtin.debug:
+            msg:
+              - "{{ snapshot_test_result.stdout_lines }}"
+              - "{{ snapshot_test_result.stderr_lines }}"
+
+        - name: "{{ recipe_name }}: Assert shell test succeeded."
+          ansible.builtin.assert:
+            that:
+              - snapshot_test_result.rc == 0
+              - "'PASS: snapshot delete during live I/O test' in snapshot_test_result.stdout"
+            fail_msg: "Test failed. Logs: {{ snapshot_test_logdir }}"
+
+        - name: "{{ recipe_name }}: Read snapshot IDs."
+          ansible.builtin.set_fact:
+            snapshot_s1_id: "{{ lookup('file', snapshot_test_logdir ~ '/s1-id.txt') | trim | int }}"
+            snapshot_s2_id: "{{ lookup('file', snapshot_test_logdir ~ '/s2-id.txt') | trim | int }}"
+            snapshot_s3_id: "{{ lookup('file', snapshot_test_logdir ~ '/s3-id.txt') | trim | int }}"
+
+        - name: "{{ recipe_name }}: Refresh CP access token."
+          ansible.builtin.set_fact:
+            snapshot_login_result: >-
+              {{ lookup('tidb_api', 'login', base_url=api_base_url,
+                        username=cp_username, password=cp_password) }}
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify only S3 remains in CP."
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/api/snapshot/list?vdev_id={{ snapshot_vdev_uuid }}"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+            status_code: 200
+            return_content: true
+          register: final_snapshot_list
+          no_log: true
+
+        - name: "{{ recipe_name }}: Assert retained snapshot identity and state."
+          ansible.builtin.assert:
+            that:
+              - final_snapshot_list.json.status == 0
+              - final_snapshot_list.json.payload.vdev_id == snapshot_vdev_uuid
+              - final_snapshot_list.json.payload.snapshots | type_debug == 'list'
+              - final_snapshot_list.json.payload.snapshots | length == 1
+              - final_snapshot_list.json.payload.snapshots[0].snapshot_id | int == snapshot_s3_id | int
+              - final_snapshot_list.json.payload.snapshots[0].snapshot_name == snapshot_s3_name
+              - final_snapshot_list.json.payload.snapshots[0].state == 'applied'
+              - final_snapshot_list.json.payload.snapshots[0].vdev_id == snapshot_vdev_uuid
+
+        - name: "{{ recipe_name }}: Lookup deleted snapshots by ID and name."
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/api/snapshot?vdev_id={{ snapshot_vdev_uuid }}&{{ item.key }}={{ item.value | urlencode }}"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+            status_code: 404
+            return_content: true
+          loop:
+            - {key: snapshot_id, value: "{{ snapshot_s1_id }}"}
+            - {key: snapshot_id, value: "{{ snapshot_s2_id }}"}
+            - {key: name, value: "{{ snapshot_s1_name }}"}
+            - {key: name, value: "{{ snapshot_s2_name }}"}
+          register: deleted_snapshot_results
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify deleted snapshot responses."
+          ansible.builtin.assert:
+            that:
+              - item.status == 404
+              - item.json.status == 300
+          loop: "{{ deleted_snapshot_results.results }}"
+          no_log: true
+
+        # Only the single NISD created by the shared setup is inspected here.
+        # An initialized chunk may have no user snapshots; participating chunks
+        # must have exactly S3 and at least one such chunk must be observed.
+        - name: "{{ recipe_name }}: Read NISD chunk snapshot metadata."
+          vars:
+            stage: verify_retained_s3
+            response: >-
+              {{ lookup('niova_ctlrequest', 'lookup', snapshot_nisd_uuid,
+                        ['/nisd_chunks'], 'nisd', lookout_uuid) }}
+            chunks: "{{ response['//nisd_chunks'] | default([]) }}"
+          ansible.builtin.set_fact:
+            matching_vdev_chunks: >-
+              {{ (chunks if chunks | type_debug == 'list' else [])
+                 | selectattr('vdev-uuid', 'defined')
+                 | selectattr('vdev-uuid', 'equalto', snapshot_vdev_uuid | string)
+                 | list }}
+
+        - name: "{{ recipe_name }}: Verify NISD chunks and snapshot statistics exist."
+          ansible.builtin.assert:
+            that:
+              - matching_vdev_chunks | length > 0
+              - item['snapshot-info'] is mapping
+              - item['snapshot-info']['snapshot-count'] is defined
+              - item['snapshot-info']['highest-snapshot-id'] is defined
+              - >-
+                (item['snapshot-info']['snapshot-count'] == 0 and
+                 item['snapshot-info']['highest-snapshot-id'] == 0)
+                or
+                (item['snapshot-info']['snapshot-count'] == 1 and
+                 item['snapshot-info']['highest-snapshot-id'] == snapshot_s3_id | int)
+          loop: "{{ matching_vdev_chunks }}"
+          loop_control:
+            label: "{{ item.number | default('unknown') }}"
+
+        - name: "{{ recipe_name }}: Verify at least one chunk retains S3."
+          ansible.builtin.assert:
+            that:
+              - matching_vdev_chunks | length > 0
+              - >-
+                matching_vdev_chunks
+                | selectattr('snapshot-info.snapshot-count', 'defined')
+                | selectattr('snapshot-info.snapshot-count', 'equalto', 1)
+                | list | length > 0
+
+        - name: "{{ recipe_name }}: Report successful execution."
+          ansible.builtin.debug:
+            msg:
+              - "Snapshot deletion during live I/O PASSED"
+              - "S1 and S2 removed while fio writes were progressing"
+              - "Only S3 remains applied; m3, b and S3 I/O-region SHA256 unchanged"
+              - "fio completed without errors; live m4 and b verified"
+              - "Action-6 events acknowledged, tracking rows removed, cleanup jobs done"
+              - "logs={{ snapshot_test_logdir }}"
+
+      always:
+        - name: "{{ recipe_name }}: Delete remaining test snapshots."
+          ansible.builtin.command:
+            argv:
+              - sudo
+              - -E
+              - timeout
+              - --kill-after=5s
+              - 90s
+              - "{{ niova_snapshot_bin }}"
+              - --vdev
+              - "{{ snapshot_vdev_uuid | default('') }}"
+              - --op
+              - delete
+              - --snapshot-name
+              - "{{ item }}"
+          environment: "{{ snapshot_cli_env }}"
+          loop:
+            - "{{ snapshot_s1_name }}"
+            - "{{ snapshot_s2_name }}"
+            - "{{ snapshot_s3_name }}"
+          register: snapshot_cleanup_result
+          changed_when: snapshot_cleanup_result.rc == 0
+          failed_when: false
+          when: snapshot_vdev_uuid is defined and snapshot_vdev_uuid | length > 0
+
+        - name: "{{ recipe_name }}: Stop mdsvc-api and TiDB stack."
+          ansible.builtin.set_fact:
+            teardown_status: "{{ lookup('tidb_setup', 'docker_teardown') }}"
+          failed_when: false

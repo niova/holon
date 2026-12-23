@@ -1,0 +1,248 @@
+# SNAP-15 / EXT-14: mounted snapshot deletion is rejected; retry after unmount.
+- import_playbook: tidb_snapshot_setup.yml
+  vars:
+    snapshot_enable_cp_event_handler: 1
+
+- name: tidb_snapshot_delete_mounted.yml
+  hosts: localhost
+  connection: local
+  vars:
+    recipe_name: tidb_snapshot_delete_mounted
+    api_base_url: http://localhost:8081
+    cp_username: admin
+    cp_password: admin
+    holon_repo: "{{ playbook_dir }}/.."
+    snapshot_test_script: "{{ holon_repo }}/scripts/snapshot-delete-mounted.sh"
+    snapshot_test_helpers: "{{ holon_repo }}/scripts/snapshot_helper.sh"
+    niova_snapshot_bin: >-
+      {{ (lookup('env', 'NIOVA_BIN_PATH') ~ '/bin/niova/niova-snapshot')
+         if lookup('env', 'NIOVA_BIN_PATH') else 'niova-snapshot' }}
+    niova_ublk_bin: >-
+      {{ (lookup('env', 'NIOVA_BIN_PATH') ~ '/bin/niova-ublk')
+         if lookup('env', 'NIOVA_BIN_PATH') else 'niova-ublk' }}
+    gossip_path: "{{ lookup('env', 'NIOVA_WORKSPACE') }}/mdsvc-tidb/configs/gossipNodes"
+    snapshot_s1_name: "mounted-delete-{{ ClusterParams.raft_uuid }}"
+    snapshot_mounted_delete_policy: reject
+    # Set to the documented CLI rejection diagnostic once confirmed by the team.
+    snapshot_mounted_delete_error_regex: ""
+    snapshot_timeout: 30
+    snapshot_ublk_timeout: 30
+    snapshot_delete_timeout: 90
+    snapshot_io_timeout: 30
+    snapshot_reader_runtime: 180
+    snapshot_post_rejection_seconds: 10
+    snapshot_invalid_mount_timeout: 30
+    snapshot_nisd_process_names: "nisd,niova-nisd,niova-block,niova-block-nisd"
+    lookout_uuid: ""
+    ncp_event_ping_key: "/ncp_event/ping_enabled"
+    snapshot_cli_env:
+      NIOVA_GOSSIP_PATH: "{{ gossip_path }}"
+      NIOVA_GOSSIP_KEY: dummy
+      NIOVA_BLOCK_CP_AUTH_USERNAME: "{{ cp_username }}"
+      NIOVA_BLOCK_CP_AUTH_SECRET: "{{ cp_password }}"
+      NIOVA_BLOCK_MDSVC_GET_CHUNKS_LIMIT: "256"
+      NIOVA_BLOCK_PROXY_TAG: mdsvc-tidb
+      NIOVA_BLOCK_UBLK_UNIFIED: "0"
+
+  tasks:
+    - block:
+        - name: "{{ recipe_name }}: Build test log directory."
+          ansible.builtin.set_fact:
+            snapshot_test_logdir: >-
+              {{ ClusterParams.base_dir }}/{{ ClusterParams.raft_uuid }}/snapshot-delete-mounted
+
+        - name: "{{ recipe_name }}: Verify common setup and policy."
+          ansible.builtin.assert:
+            that:
+              - snapshot_vdev_uuid is defined and snapshot_vdev_uuid | length > 0
+              - snapshot_nisd_uuid is defined and snapshot_nisd_uuid | length > 0
+              - snapshot_live_device is defined and snapshot_live_device | length > 0
+              - snapshot_mounted_delete_policy == 'reject'
+            fail_msg: "Missing fresh VDEV setup or unconfirmed mounted snapshot deletion policy."
+
+        - name: "{{ recipe_name }}: Wait for NISD event handler."
+          vars:
+            stage: wait_for_async_event_ping
+          ansible.builtin.set_fact:
+            ping_state: >-
+              {{ lookup('niova_ctlrequest', 'lookup', snapshot_nisd_uuid,
+                        ncp_event_ping_key, 'nisd', lookout_uuid) }}
+          register: ping_result
+          retries: 45
+          delay: 1
+          until: >-
+            (ping_result.ansible_facts.ping_state['/ncp_event/ping_enabled']
+             | default('') | string | lower) in ['1', 'true']
+
+        - name: "{{ recipe_name }}: Run mounted snapshot deletion test."
+          ansible.builtin.command:
+            argv:
+              - bash
+              - "{{ snapshot_test_script }}"
+          environment: >-
+            {{ snapshot_cli_env | combine({
+              'VDEV_UUID': snapshot_vdev_uuid,
+              'LIVE_DEVICE': snapshot_live_device,
+              'SNAPSHOT_S1': snapshot_s1_name,
+              'NIOVA_SNAPSHOT': niova_snapshot_bin,
+              'NIOVA_UBLK': niova_ublk_bin,
+              'SNAPSHOT_TEST_HELPERS': snapshot_test_helpers,
+              'MDSVC_API_URL': api_base_url,
+              'INTEGRATION_ADMIN_USERNAME': cp_username,
+              'INTEGRATION_ADMIN_PASSWORD': cp_password,
+              'TEST_LOGDIR': snapshot_test_logdir,
+              'MYSQL_HOST': ClusterParams.mysql_host | default('127.0.0.1'),
+              'MYSQL_PORT': ClusterParams.mysql_port | default(4000) | string,
+              'MYSQL_USER': ClusterParams.mysql_user | default('root'),
+              'MYSQL_PWD': ClusterParams.mysql_password | default(''),
+              'MOUNTED_DELETE_POLICY': snapshot_mounted_delete_policy,
+              'MOUNTED_DELETE_ERROR_REGEX': snapshot_mounted_delete_error_regex,
+              'NISD_PROCESS_NAMES': snapshot_nisd_process_names,
+              'SNAPSHOT_TIMEOUT': snapshot_timeout | string,
+              'UBLK_TIMEOUT': snapshot_ublk_timeout | string,
+              'DELETE_TIMEOUT': snapshot_delete_timeout | string,
+              'IO_TIMEOUT': snapshot_io_timeout | string,
+              'READER_RUNTIME': snapshot_reader_runtime | string,
+              'POST_REJECTION_SECONDS': snapshot_post_rejection_seconds | string,
+              'INVALID_MOUNT_TIMEOUT': snapshot_invalid_mount_timeout | string
+            }) }}
+          register: snapshot_test_result
+          failed_when: false
+
+        - name: "{{ recipe_name }}: Print test output."
+          ansible.builtin.debug:
+            msg:
+              - "{{ snapshot_test_result.stdout_lines }}"
+              - "{{ snapshot_test_result.stderr_lines }}"
+
+        - name: "{{ recipe_name }}: Assert shell test succeeded."
+          ansible.builtin.assert:
+            that:
+              - snapshot_test_result.rc == 0
+              - "'PASS: mounted snapshot deletion test' in snapshot_test_result.stdout"
+            fail_msg: "Mounted snapshot deletion test failed. Logs: {{ snapshot_test_logdir }}"
+
+        - name: "{{ recipe_name }}: Read deleted snapshot ID."
+          ansible.builtin.set_fact:
+            snapshot_s1_id: "{{ lookup('file', snapshot_test_logdir ~ '/s1-id.txt') | trim | int }}"
+
+        - name: "{{ recipe_name }}: Refresh CP access token."
+          ansible.builtin.set_fact:
+            snapshot_login_result: >-
+              {{ lookup('tidb_api', 'login', base_url=api_base_url,
+                        username=cp_username, password=cp_password) }}
+          no_log: true
+
+        - name: "{{ recipe_name }}: Read final CP snapshot list."
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/api/snapshot/list?vdev_id={{ snapshot_vdev_uuid }}"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+            status_code: 200
+            return_content: true
+          register: final_snapshot_list
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify no snapshots remain in CP."
+          ansible.builtin.assert:
+            that:
+              - final_snapshot_list.json.status == 0
+              - final_snapshot_list.json.payload.vdev_id == snapshot_vdev_uuid
+              - final_snapshot_list.json.payload.snapshots | type_debug == 'list'
+              - final_snapshot_list.json.payload.snapshots | length == 0
+
+        - name: "{{ recipe_name }}: Verify deleted snapshot lookup by ID and name."
+          ansible.builtin.uri:
+            url: "{{ api_base_url }}/api/snapshot?vdev_id={{ snapshot_vdev_uuid }}&{{ item.key }}={{ item.value | urlencode }}"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+            status_code: 404
+            return_content: true
+          loop:
+            - {key: snapshot_id, value: "{{ snapshot_s1_id }}"}
+            - {key: name, value: "{{ snapshot_s1_name }}"}
+          register: deleted_snapshot_results
+          no_log: true
+
+        - name: "{{ recipe_name }}: Assert not-found application status."
+          ansible.builtin.assert:
+            that:
+              - item.status == 404
+              - item.json.status == 300
+          loop: "{{ deleted_snapshot_results.results }}"
+          no_log: true
+
+        # The shared setup provisions a single NISD.
+        - name: "{{ recipe_name }}: Read NISD chunk snapshot metadata."
+          vars:
+            stage: verify_deleted_s1
+            response: >-
+              {{ lookup('niova_ctlrequest', 'lookup', snapshot_nisd_uuid,
+                        ['/nisd_chunks'], 'nisd', lookout_uuid) }}
+            chunks: "{{ response['//nisd_chunks'] | default([]) }}"
+          ansible.builtin.set_fact:
+            matching_vdev_chunks: >-
+              {{ (chunks if chunks | type_debug == 'list' else [])
+                 | selectattr('vdev-uuid', 'defined')
+                 | selectattr('vdev-uuid', 'equalto', snapshot_vdev_uuid | string)
+                 | list }}
+
+        - name: "{{ recipe_name }}: Assert NISD is responsive and has VDEV chunks."
+          ansible.builtin.assert:
+            that:
+              - matching_vdev_chunks | length > 0
+
+        - name: "{{ recipe_name }}: Assert NISD snapshot data was removed."
+          ansible.builtin.assert:
+            that:
+              - item['snapshot-info'] is mapping
+              - item['snapshot-info']['snapshot-count'] is defined
+              - item['snapshot-info']['snapshot-count'] | int == 0
+          loop: "{{ matching_vdev_chunks }}"
+          loop_control:
+            label: "{{ item.number | default('unknown') }}"
+
+        - name: "{{ recipe_name }}: Report successful execution."
+          ansible.builtin.debug:
+            msg:
+              - "SNAP-15 PASSED: mounted snapshot deletion rejected."
+              - "S1 retained A while mounted; background reads continued without corruption."
+              - "RO client and CP reference counts remained valid; no deletion jobs or events created on rejection."
+              - "After unmount, deletion completed and Action-6 events were acknowledged."
+              - "Deleted S1 cannot be found or mounted by ID or name; live VDEV still contains B."
+              - "logs={{ snapshot_test_logdir }}"
+
+      always:
+        # Only clean up the dedicated test snapshot if the shell test did not pass.
+        # Shell EXIT cleanup stops test-owned readers/mounts first.
+        - name: "{{ recipe_name }}: Best-effort cleanup of remaining S1."
+          ansible.builtin.command:
+            argv:
+              - sudo
+              - -E
+              - timeout
+              - --kill-after=5s
+              - "{{ snapshot_delete_timeout }}s"
+              - "{{ niova_snapshot_bin }}"
+              - --vdev
+              - "{{ snapshot_vdev_uuid }}"
+              - --op
+              - delete
+              - --snapshot-name
+              - "{{ snapshot_s1_name }}"
+              - --keep
+          environment: "{{ snapshot_cli_env }}"
+          register: snapshot_cleanup_result
+          changed_when: snapshot_cleanup_result.rc == 0
+          failed_when: false
+          when:
+            - snapshot_vdev_uuid is defined and snapshot_vdev_uuid | length > 0
+            - snapshot_test_result is defined
+            - snapshot_test_result.rc | default(1) != 0
+
+        - name: "{{ recipe_name }}: Stop mdsvc-api and TiDB stack."
+          ansible.builtin.set_fact:
+            teardown_status: "{{ lookup('tidb_setup', 'docker_teardown') }}"
+          failed_when: false

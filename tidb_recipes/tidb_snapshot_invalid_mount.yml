@@ -1,0 +1,988 @@
+# SNAP-14 / EXT-13: Mount an invalid or deleted snapshot.
+#
+# Verify that nonexistent and deleted snapshot references
+# cannot be mounted and that failed mount attempts do not
+# affect the original live RW client.
+
+- import_playbook: tidb_snapshot_setup.yml
+  vars:
+    snapshot_enable_cp_event_handler: 1
+
+- name: "tidb_snapshot_invalid_mount.yml"
+  hosts: localhost
+  connection: local
+
+  vars:
+    recipe_name: "tidb_snapshot_invalid_mount"
+
+    api_base_url: "http://localhost:8081"
+    cp_username: "admin"
+    cp_password: "admin"
+
+    holon_repo: "{{ playbook_dir }}/.."
+
+    snapshot_test_script: >-
+      {{ holon_repo }}/scripts/snapshot-invalid-mount.sh
+
+    snapshot_test_helpers: >-
+      {{ holon_repo }}/scripts/snapshot_helper.sh
+
+    niova_snapshot_bin: >-
+      {{
+        (lookup('env', 'NIOVA_BIN_PATH') ~ '/bin/niova/niova-snapshot')
+        if lookup('env', 'NIOVA_BIN_PATH')
+        else 'niova-snapshot'
+      }}
+
+    niova_ublk_bin: >-
+      {{
+        (lookup('env', 'NIOVA_BIN_PATH') ~ '/bin/niova-ublk')
+        if lookup('env', 'NIOVA_BIN_PATH')
+        else 'niova-ublk'
+      }}
+
+    gossip_path: >-
+      {{ lookup('env', 'NIOVA_WORKSPACE') }}/mdsvc-tidb/configs/gossipNodes
+
+    snapshot_s1_name: "invalid-mount-s1"
+
+    invalid_snapshot_id: 999999999
+
+    snapshot_timeout: 30
+    snapshot_ublk_timeout: 30
+    invalid_mount_timeout: 30
+    snapshot_delete_timeout: 90
+    snapshot_io_timeout: 60
+
+    lookout_uuid: ""
+
+    ncp_event_ping_key: "/ncp_event/ping_enabled"
+
+    snapshot_cli_env:
+      NIOVA_GOSSIP_PATH: "{{ gossip_path }}"
+      NIOVA_GOSSIP_KEY: "dummy"
+
+      NIOVA_BLOCK_CP_AUTH_USERNAME: "{{ cp_username }}"
+      NIOVA_BLOCK_CP_AUTH_SECRET: "{{ cp_password }}"
+
+      NIOVA_BLOCK_MDSVC_GET_CHUNKS_LIMIT: "256"
+      NIOVA_BLOCK_PROXY_TAG: "mdsvc-tidb"
+      NIOVA_BLOCK_UBLK_UNIFIED: "0"
+
+  tasks:
+    - block:
+
+        # ----------------------------------------------------
+        # 1. Prepare test environment.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Build test log directory."
+          ansible.builtin.set_fact:
+            snapshot_test_logdir: >-
+              {{ ClusterParams.base_dir }}/{{ ClusterParams.raft_uuid }}/snapshot-invalid-mount
+
+        - name: "{{ recipe_name }}: Verify snapshot test script exists."
+          ansible.builtin.stat:
+            path: "{{ snapshot_test_script }}"
+          register: snapshot_script_stat
+
+        - name: "{{ recipe_name }}: Verify snapshot helper exists."
+          ansible.builtin.stat:
+            path: "{{ snapshot_test_helpers }}"
+          register: snapshot_helper_stat
+
+        - name: "{{ recipe_name }}: Assert required test files exist."
+          ansible.builtin.assert:
+            that:
+              - snapshot_script_stat.stat.exists
+              - snapshot_helper_stat.stat.exists
+            fail_msg: >-
+              Snapshot test script or helper is missing.
+
+        - name: "{{ recipe_name }}: Verify niova-snapshot exists."
+          ansible.builtin.stat:
+            path: "{{ niova_snapshot_bin }}"
+          register: snapshot_cli_stat
+          when: "'/' in niova_snapshot_bin"
+
+        - name: "{{ recipe_name }}: Assert snapshot CLI is executable."
+          ansible.builtin.assert:
+            that:
+              - snapshot_cli_stat.stat.exists
+              - snapshot_cli_stat.stat.executable
+          when: "'/' in niova_snapshot_bin"
+
+        # ----------------------------------------------------
+        # 2. Verify common snapshot setup results.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Verify snapshot setup."
+          ansible.builtin.assert:
+            that:
+              - snapshot_login_result is defined
+              - snapshot_login_result.access_token is defined
+              - snapshot_login_result.access_token | length > 0
+              - snapshot_vdev_uuid is defined
+              - snapshot_vdev_uuid | length > 0
+              - snapshot_nisd_uuid is defined
+              - snapshot_nisd_uuid | length > 0
+              - snapshot_live_device is defined
+              - snapshot_live_device | length > 0
+            fail_msg: >-
+              Snapshot setup did not provide the required values.
+
+        - name: "{{ recipe_name }}: Verify live block device."
+          ansible.builtin.stat:
+            path: "{{ snapshot_live_device }}"
+          register: live_device_stat
+
+        - name: "{{ recipe_name }}: Assert live block device is ready."
+          ansible.builtin.assert:
+            that:
+              - live_device_stat.stat.exists
+              - live_device_stat.stat.isblk | default(false)
+            fail_msg: >-
+              Live ublk device is not ready:
+              {{ snapshot_live_device }}
+
+        # ----------------------------------------------------
+        # 3. Wait for NISD asynchronous event handler.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Wait for async-event ping."
+          vars:
+            stage: "wait_for_async_event_ping"
+            ping_state: >-
+              {{
+                lookup(
+                  'niova_ctlrequest',
+                  'lookup',
+                  snapshot_nisd_uuid,
+                  ncp_event_ping_key,
+                  'nisd',
+                  lookout_uuid
+                )
+              }}
+          ansible.builtin.debug:
+            msg: "NCP event ping state: {{ ping_state }}"
+          register: ping_enabled_result
+          retries: 45
+          delay: 1
+          until: >-
+            (
+              lookup(
+                'niova_ctlrequest',
+                'lookup',
+                snapshot_nisd_uuid,
+                ncp_event_ping_key,
+                'nisd',
+                lookout_uuid
+              )['/ncp_event/ping_enabled']
+              | string | lower
+            ) in ['1', 'true']
+
+        # ----------------------------------------------------
+        # 4. Refresh CP authentication.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Login to Control Plane."
+          ansible.builtin.set_fact:
+            snapshot_login_result: >-
+              {{
+                lookup(
+                  'tidb_api',
+                  'login',
+                  base_url=api_base_url,
+                  username=cp_username,
+                  password=cp_password
+                )
+              }}
+          no_log: true
+
+        # ----------------------------------------------------
+        # 5. Verify initial CP snapshot list is empty.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Retrieve initial snapshot list."
+          ansible.builtin.uri:
+            url: >-
+              {{ api_base_url }}/api/snapshot/list?vdev_id={{ snapshot_vdev_uuid }}
+            method: GET
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+            status_code: 200
+            return_content: true
+          register: initial_snapshot_list
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify initial snapshot list is empty."
+          ansible.builtin.assert:
+            that:
+              - initial_snapshot_list.status == 200
+              - initial_snapshot_list.json.status == 0
+
+              - initial_snapshot_list.json.payload is defined
+
+              - >-
+                initial_snapshot_list.json.payload.vdev_id
+                == snapshot_vdev_uuid
+
+              - >-
+                initial_snapshot_list.json.payload.snapshots
+                is defined
+
+              - >-
+                initial_snapshot_list.json.payload.snapshots
+                | type_debug == 'list'
+
+              - >-
+                initial_snapshot_list.json.payload.snapshots
+                | length == 0
+
+            fail_msg: >-
+              Expected a fresh VDEV with no snapshots.
+              Response: {{ initial_snapshot_list.json }}
+
+        # ----------------------------------------------------
+        # 6. Run invalid snapshot mount test.
+        #
+        # The shell script verifies:
+        #   - Nonexistent snapshot name mount rejection.
+        #   - Nonexistent snapshot ID mount rejection.
+        #   - Successful snapshot creation.
+        #   - Valid snapshot mount by name and ID.
+        #   - Snapshot deletion completion.
+        #   - Deleted snapshot ID mount rejection.
+        #   - Deleted snapshot name mount rejection.
+        #   - No stale local clients or devices.
+        #   - Live RW client and data remain unaffected.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Run invalid snapshot mount test."
+          ansible.builtin.command:
+            argv:
+              - bash
+              - "{{ snapshot_test_script }}"
+          environment: >-
+            {{
+              snapshot_cli_env | combine({
+                'MYSQL_HOST': ClusterParams.mysql_host
+                  | default('127.0.0.1'),
+
+                'MYSQL_PORT': ClusterParams.mysql_port
+                  | default(4000) | string,
+
+                'MYSQL_USER': ClusterParams.mysql_user
+                  | default('root'),
+
+                'MYSQL_PWD': ClusterParams.mysql_password
+                  | default(''),
+
+                'VDEV_UUID': snapshot_vdev_uuid,
+                'LIVE_DEVICE': snapshot_live_device,
+
+                'SNAPSHOT_S1': snapshot_s1_name,
+
+                'INVALID_SNAPSHOT_ID':
+                  invalid_snapshot_id | string,
+
+                'NIOVA_SNAPSHOT': niova_snapshot_bin,
+                'NIOVA_UBLK': niova_ublk_bin,
+
+                'SNAPSHOT_TEST_HELPERS': snapshot_test_helpers,
+
+                'MDSVC_API_URL': api_base_url,
+                'INTEGRATION_ADMIN_USERNAME': cp_username,
+                'INTEGRATION_ADMIN_PASSWORD': cp_password,
+
+                'TEST_LOGDIR': snapshot_test_logdir,
+
+                'SNAPSHOT_TIMEOUT': snapshot_timeout | string,
+                'UBLK_TIMEOUT': snapshot_ublk_timeout | string,
+
+                'INVALID_MOUNT_TIMEOUT':
+                  invalid_mount_timeout | string,
+
+                'DELETE_TIMEOUT':
+                  snapshot_delete_timeout | string,
+
+                'IO_TIMEOUT':
+                  snapshot_io_timeout | string
+              })
+            }}
+          register: snapshot_test_result
+          failed_when: false
+
+        - name: "{{ recipe_name }}: Print snapshot test output."
+          ansible.builtin.debug:
+            var: snapshot_test_result.stdout_lines
+
+        - name: "{{ recipe_name }}: Print snapshot test errors."
+          ansible.builtin.debug:
+            var: snapshot_test_result.stderr_lines
+          when: snapshot_test_result.rc != 0
+
+        - name: "{{ recipe_name }}: Assert invalid mount test succeeded."
+          ansible.builtin.assert:
+            that:
+              - snapshot_test_result.rc == 0
+              - >-
+                'PASS: snapshot invalid mount test'
+                in snapshot_test_result.stdout
+            fail_msg: >-
+              Invalid snapshot mount test failed.
+              Logs: {{ snapshot_test_logdir }}
+
+        # ----------------------------------------------------
+        # 7. Retrieve snapshot ID and negative test count.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Read snapshot test results."
+          ansible.builtin.set_fact:
+            snapshot_s1_id: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/s1-id.txt'
+                ) | trim | int
+              }}
+
+            negative_mount_test_count: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/negative-test-count.txt'
+                ) | trim | int
+              }}
+
+        - name: "{{ recipe_name }}: Verify negative test count."
+          ansible.builtin.assert:
+            that:
+              - snapshot_s1_id | int > 0
+              - negative_mount_test_count | int == 4
+
+            fail_msg: >-
+              Expected four rejected invalid snapshot mount attempts.
+
+        # ----------------------------------------------------
+        # 8. Independently verify each mount failure return code.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Verify invalid mount return codes."
+          vars:
+            mount_rc: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/' ~ item ~ '-mount-rc.txt'
+                ) | trim | int
+              }}
+          ansible.builtin.assert:
+            that:
+              - mount_rc | int > 0
+              - mount_rc | int < 124
+            fail_msg: >-
+              {{ item }} did not return a controlled failure.
+              Return code: {{ mount_rc }}
+            success_msg: >-
+              {{ item }} rejected with return code {{ mount_rc }}.
+          loop:
+            - nonexistent-name
+            - nonexistent-id
+            - deleted-id
+            - deleted-name
+
+        # ------------------------------------------------------------
+        # Verify explicit CP rejection of all invalid snapshot mounts.
+        # ------------------------------------------------------------
+
+        - name: "{{ recipe_name }}: Verify CP mount rejection responses."
+          vars:
+            mount_response: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/' ~ item
+                  ~ '-cp-mount-response.json'
+                ) | from_json
+              }}
+
+            mount_http_status: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/' ~ item
+                  ~ '-cp-mount-http-status.txt'
+                ) | trim | int(default=-1)
+              }}
+
+          ansible.builtin.assert:
+            that:
+              - mount_http_status | int == 200
+
+              - mount_response.status is defined
+              - mount_response.status == 300
+
+              - mount_response.error is defined
+              - mount_response.error is string
+              - mount_response.error | trim | length > 0
+
+              - >-
+                mount_response.payload is not defined
+                or mount_response.payload is none
+
+            fail_msg: >-
+              {{ item }} did not return the expected CP
+              StatusNotFound response.
+
+              HTTP status: {{ mount_http_status }}
+              Response: {{ mount_response }}
+
+            success_msg: >-
+              {{ item }} rejected with HTTP 200,
+              StatusNotFound=300 and an explicit error message.
+
+          loop:
+            - nonexistent-name
+            - nonexistent-id
+            - deleted-id
+            - deleted-name
+
+          loop_control:
+            label: "{{ item }}"
+
+        # ----------------------------------------------------
+        # 9. Verify device inventory for each failed mount.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Verify no devices leaked after invalid mounts."
+          vars:
+            devices_before: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/' ~ item ~ '-devices-before.txt'
+                ).splitlines()
+                | sort
+              }}
+            devices_after: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/' ~ item ~ '-devices-after.txt'
+                ).splitlines()
+                | sort
+              }}
+          ansible.builtin.assert:
+            that:
+              - devices_before == devices_after
+            fail_msg: >-
+              Device inventory changed after {{ item }}.
+              Before: {{ devices_before }}
+              After: {{ devices_after }}
+            success_msg: >-
+              {{ item }} did not leave a stale ublk device.
+          loop:
+            - nonexistent-name
+            - nonexistent-id
+            - deleted-id
+            - deleted-name
+
+        # ------------------------------------------------------------
+        # Verify that rejected clients did not leave CP active mounts.
+        # ------------------------------------------------------------
+
+        - name: "{{ recipe_name }}: Verify rejected client attachment counts."
+          vars:
+            attachment_count: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/' ~ item ~ '-attachment-count.txt'
+                ) | trim | int(default=-1)
+              }}
+
+          ansible.builtin.assert:
+            that:
+              - attachment_count | int(default=-1) == 0
+
+            fail_msg: >-
+              Rejected snapshot mount {{ item }} left
+              a CP active-mount record.
+
+              Attachment count: {{ attachment_count }}
+
+            success_msg: >-
+              {{ item }} has no CP active-mount record.
+
+          loop:
+            - nonexistent-name
+            - nonexistent-id
+            - deleted-id
+            - deleted-name
+
+        # ------------------------------------------------------------
+        # Verify that the original RW mount counter is unchanged.
+        # ------------------------------------------------------------
+
+        - name: "{{ recipe_name }}: Read initial and final RW mount state."
+          ansible.builtin.set_fact:
+            initial_rw_mount_counter: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/initial-mount-counter.txt'
+                ) | trim | int(default=-1)
+              }}
+            final_rw_mount_counter: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/final-mount-counter.txt'
+                ) | trim | int(default=-1)
+              }}
+            initial_rw_active_mounts: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/initial-active-mounts.txt'
+                ).splitlines()
+              }}
+            final_rw_active_mounts: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/final-active-mounts.txt'
+                ).splitlines()
+              }}
+
+        - name: "{{ recipe_name }}: Verify RW mount metadata remains unchanged."
+          ansible.builtin.assert:
+            that:
+              - initial_rw_mount_counter | int > 0
+              - initial_rw_mount_counter == final_rw_mount_counter
+              - initial_rw_active_mounts | length > 0
+              - initial_rw_active_mounts == final_rw_active_mounts
+            fail_msg: >-
+              Snapshot mount attempts modified the original RW mount state.
+              Initial counter: {{ initial_rw_mount_counter }}
+              Final counter: {{ final_rw_mount_counter }}
+              Initial active mounts: {{ initial_rw_active_mounts }}
+              Final active mounts: {{ final_rw_active_mounts }}
+            success_msg: >-
+              Original RW mount counter and active-mount records
+              remain unchanged.
+
+        # ----------------------------------------------------
+        # 10. Verify original live client identity.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Read live client identities."
+          ansible.builtin.set_fact:
+            live_client_before: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/live-client-before.json'
+                ) | from_json
+              }}
+            live_client_after: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/live-client-after.json'
+                ) | from_json
+              }}
+
+        - name: "{{ recipe_name }}: Verify live client was not restarted."
+          ansible.builtin.assert:
+            that:
+              - live_client_before.pid | int > 0
+
+              - >-
+                live_client_before.pid
+                == live_client_after.pid
+
+              - >-
+                live_client_before.start_time
+                == live_client_after.start_time
+
+            fail_msg: >-
+              Original live RW client crashed or restarted.
+
+              Before: {{ live_client_before }}
+              After: {{ live_client_after }}
+
+            success_msg: >-
+              Original live RW client remained active throughout
+              all invalid mount attempts.
+
+        # ----------------------------------------------------
+        # 11. Verify initial and final device inventories.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Read initial and final device inventories."
+          ansible.builtin.set_fact:
+            initial_ublk_devices: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/initial-devices.txt'
+                ).splitlines()
+                | sort
+              }}
+
+            final_ublk_devices: >-
+              {{
+                lookup(
+                  'file',
+                  snapshot_test_logdir ~ '/final-devices.txt'
+                ).splitlines()
+                | sort
+              }}
+
+        - name: "{{ recipe_name }}: Verify final device inventory."
+          ansible.builtin.assert:
+            that:
+              - initial_ublk_devices == final_ublk_devices
+
+              - snapshot_live_device in final_ublk_devices
+
+            fail_msg: >-
+              Unexpected ublk devices remain after the test.
+
+              Initial: {{ initial_ublk_devices }}
+              Final: {{ final_ublk_devices }}
+
+        # ----------------------------------------------------
+        # 12. Refresh CP authentication.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Refresh CP access token."
+          ansible.builtin.set_fact:
+            snapshot_login_result: >-
+              {{
+                lookup(
+                  'tidb_api',
+                  'login',
+                  base_url=api_base_url,
+                  username=cp_username,
+                  password=cp_password
+                )
+              }}
+          no_log: true
+
+        # ----------------------------------------------------
+        # 13. Verify deleted snapshot lookup by ID.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Lookup deleted snapshot by ID."
+          ansible.builtin.uri:
+            url: >-
+              {{ api_base_url }}/api/snapshot?vdev_id={{ snapshot_vdev_uuid }}&snapshot_id={{ snapshot_s1_id }}
+
+            method: GET
+
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+
+            status_code: 404
+            return_content: true
+
+          register: deleted_snapshot_by_id
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify deleted ID lookup response."
+          ansible.builtin.assert:
+            that:
+              - deleted_snapshot_by_id.status == 404
+              - deleted_snapshot_by_id.json.status == 300
+
+            fail_msg: >-
+              Deleted snapshot ID unexpectedly exists.
+
+        # ----------------------------------------------------
+        # 14. Verify deleted snapshot lookup by name.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Lookup deleted snapshot by name."
+          ansible.builtin.uri:
+            url: >-
+              {{ api_base_url }}/api/snapshot?vdev_id={{ snapshot_vdev_uuid }}&name={{ snapshot_s1_name | urlencode }}
+
+            method: GET
+
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+
+            status_code: 404
+            return_content: true
+
+          register: deleted_snapshot_by_name
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify deleted name lookup response."
+          ansible.builtin.assert:
+            that:
+              - deleted_snapshot_by_name.status == 404
+              - deleted_snapshot_by_name.json.status == 300
+
+            fail_msg: >-
+              Deleted snapshot name unexpectedly exists.
+
+        # ----------------------------------------------------
+        # 15. Verify CP snapshot list remains empty.
+        #
+        # Invalid mount requests must not recreate snapshots
+        # or leave records in deleting state.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Retrieve final snapshot list."
+          ansible.builtin.uri:
+            url: >-
+              {{ api_base_url }}/api/snapshot/list?vdev_id={{ snapshot_vdev_uuid }}
+
+            method: GET
+
+            headers:
+              Authorization: "Bearer {{ snapshot_login_result.access_token }}"
+
+            status_code: 200
+            return_content: true
+
+          register: final_snapshot_list
+          no_log: true
+
+        - name: "{{ recipe_name }}: Verify final snapshot list is empty."
+          ansible.builtin.assert:
+            that:
+              - final_snapshot_list.status == 200
+              - final_snapshot_list.json.status == 0
+
+              - final_snapshot_list.json.payload is defined
+
+              - >-
+                final_snapshot_list.json.payload.vdev_id
+                == snapshot_vdev_uuid
+
+              - >-
+                final_snapshot_list.json.payload.snapshots
+                is defined
+
+              - >-
+                final_snapshot_list.json.payload.snapshots
+                | type_debug == 'list'
+
+              - >-
+                final_snapshot_list.json.payload.snapshots
+                | length == 0
+
+            fail_msg: >-
+              Invalid snapshot mount attempts left unexpected
+              CP snapshot metadata.
+
+              Response: {{ final_snapshot_list.json }}
+
+        # ----------------------------------------------------
+        # 16. Verify NISD user snapshot metadata.
+        #
+        # Snapshot count and highest snapshot ID must remain
+        # zero after deletion and the invalid mount attempts.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Wait for NISD snapshot metadata cleanup."
+          vars:
+            stage: "verify_invalid_mount_nisd_cleanup"
+
+            nisd_chunks_response: >-
+              {{
+                lookup(
+                  'niova_ctlrequest',
+                  'lookup',
+                  snapshot_nisd_uuid,
+                  ['/nisd_chunks'],
+                  'nisd',
+                  lookout_uuid
+                )
+              }}
+
+            nisd_chunks: >-
+              {{
+                nisd_chunks_response['//nisd_chunks']
+                | default([])
+              }}
+
+          ansible.builtin.set_fact:
+            matching_vdev_chunks: >-
+              {{
+                (
+                  nisd_chunks
+                  if (nisd_chunks | type_debug == 'list')
+                  else []
+                )
+                | selectattr('vdev-uuid', 'defined')
+                | selectattr(
+                    'vdev-uuid',
+                    'equalto',
+                    snapshot_vdev_uuid | string
+                  )
+                | list
+              }}
+
+          register: nisd_snapshot_cleanup_result
+
+          retries: 45
+          delay: 1
+
+          until:
+            - >-
+              nisd_snapshot_cleanup_result.ansible_facts
+              .matching_vdev_chunks | length > 0
+
+            - >-
+              (
+                nisd_snapshot_cleanup_result.ansible_facts
+                .matching_vdev_chunks
+                | selectattr('snapshot-info', 'defined')
+                | selectattr('snapshot-info.snapshot-count', 'defined')
+                | selectattr('snapshot-info.highest-snapshot-id', 'defined')
+                | selectattr('snapshot-info.snapshot-count', 'equalto', 0)
+                | selectattr('snapshot-info.highest-snapshot-id', 'equalto', 0)
+                | list
+                | length
+              )
+              ==
+              (
+                nisd_snapshot_cleanup_result.ansible_facts
+                .matching_vdev_chunks
+                | length
+              )
+
+        - name: "{{ recipe_name }}: Verify NISD snapshot statistics."
+          ansible.builtin.assert:
+            that:
+              - item['snapshot-info'] is defined
+              - item['snapshot-info']['snapshot-count'] == 0
+              - item['snapshot-info']['highest-snapshot-id'] == 0
+
+            fail_msg: >-
+              Unexpected snapshot metadata exists on NISD
+              {{ snapshot_nisd_uuid }},
+              chunk {{ item.number | default('unknown') }}.
+
+              Snapshot info:
+              {{ item['snapshot-info'] | default({}) }}
+
+            success_msg: >-
+              Chunk {{ item.number | default('unknown') }}
+              contains no user snapshot metadata.
+
+          loop: "{{ matching_vdev_chunks }}"
+
+          loop_control:
+            label: "{{ item.number | default('unknown') }}"
+
+        # ----------------------------------------------------
+        # 17. Verify live RW device remains available.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Verify final live block device."
+          ansible.builtin.stat:
+            path: "{{ snapshot_live_device }}"
+          register: final_live_device
+
+        - name: "{{ recipe_name }}: Assert live device remains available."
+          ansible.builtin.assert:
+            that:
+              - final_live_device.stat.exists
+              - final_live_device.stat.isblk | default(false)
+
+            fail_msg: >-
+              Live VDEV disappeared during the invalid mount test.
+
+        # ----------------------------------------------------
+        # 18. Report successful test execution.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Report successful verification."
+          ansible.builtin.debug:
+            msg:
+              - "SNAP-14: Invalid snapshot mount test PASSED"
+
+              - "vdev={{ snapshot_vdev_uuid }}"
+              - "live_device={{ snapshot_live_device }}"
+
+              - "snapshot_name={{ snapshot_s1_name }}"
+              - "snapshot_id={{ snapshot_s1_id }}"
+
+              - "Nonexistent snapshot name mount rejected"
+              - "Nonexistent snapshot ID mount rejected"
+
+              - "Valid snapshot mount by name succeeded"
+              - "Valid snapshot mount by ID succeeded"
+              - "Valid snapshot returned pattern A"
+
+              - "Snapshot deletion completed"
+
+              - "Deleted snapshot ID mount rejected"
+              - "Deleted snapshot name mount rejected"
+
+              - "Negative mount tests=4"
+              - "No stale local snapshot clients"
+              - "No stale snapshot block devices"
+
+              - "CP snapshot list is empty"
+              - "Inspected NISD snapshot counts are zero"
+              - "NISD highest snapshot IDs are zero"
+
+              - "Original live client PID={{ live_client_before.pid }}"
+              - "Original live RW client remains active"
+
+              - "Live pattern A preserved after invalid mounts"
+              - "Final live write succeeded"
+              - "Final live data contains pattern B"
+
+              - "logs={{ snapshot_test_logdir }}"
+
+      always:
+
+        # ----------------------------------------------------
+        # Cleanup remaining snapshot if the test failed
+        # before successful deletion.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Delete remaining test snapshot."
+          ansible.builtin.command:
+            argv:
+              - sudo
+              - -E
+              - timeout
+              - --kill-after=5s
+              - "90s"
+              - "{{ niova_snapshot_bin }}"
+              - --vdev
+              - "{{ snapshot_vdev_uuid | default('') }}"
+              - --op
+              - delete
+              - --snapshot-name
+              - "{{ snapshot_s1_name }}"
+          environment: "{{ snapshot_cli_env }}"
+          register: snapshot_cleanup_result
+          changed_when: snapshot_cleanup_result.rc == 0
+          failed_when: false
+          when:
+            - snapshot_vdev_uuid is defined
+            - snapshot_vdev_uuid | length > 0
+            - >-
+              snapshot_test_result is not defined
+              or (snapshot_test_result.rc | default(1)) != 0
+
+        # ----------------------------------------------------
+        # Stop mdsvc-api and TiDB.
+        # ----------------------------------------------------
+
+        - name: "{{ recipe_name }}: Stop mdsvc-api and TiDB stack."
+          ansible.builtin.set_fact:
+            teardown_status: >-
+              {{ lookup('tidb_setup', 'docker_teardown') }}
+          failed_when: false
