@@ -6,7 +6,7 @@
 #      (mdk_ key as the password) gets the same token; a [vdev:read] key
 #      gets no read/write mount, so the client fails at the CP.
 #   2. A NISD that validates tokens with that key serves the client, logged
-#      in with the password or with a [vdev:read,vdev:write] API key.
+#      in with the password or with a [vdev:read,vdev:mount] API key.
 #   3. A NISD with another secret, or of another tenant, refuses the token:
 #      the client aborts with "refused the vdev token", the NISD logs
 #      auth_failure.
@@ -107,14 +107,14 @@
         # can only read. Clients log in with the key in place of the password.
         # ----------------------------------------
 
-        - name: "{{ recipe_name }}: Create a [vdev:read,vdev:write] API key."
+        - name: "{{ recipe_name }}: Create a [vdev:read,vdev:mount] API key."
           set_fact:
             rw_api_key: >-
               {{ lookup('tidb_api', 'create_api_key', base_url=api_base_url,
                         token=login_result.access_token,
                         user_id=(lookup('tidb_api', 'decode_vdev_token',
                                         vdev_token=login_result.access_token).claims.uid),
-                        name='holon-vdev-rw', scopes=['vdev:read', 'vdev:write']) }}
+                        name='holon-vdev-rw', scopes=['vdev:read', 'vdev:mount']) }}
           no_log: true
 
         - name: "{{ recipe_name }}: Create a [vdev:read] API key."
@@ -141,7 +141,7 @@
           assert:
             that:
               - rw_api_key.key is match('^mdk_')
-              - rw_api_key.scopes | sort == ['vdev:read', 'vdev:write']
+              - rw_api_key.scopes | sort == ['vdev:mount', 'vdev:read']
               - ro_api_key.scopes == ['vdev:read']
               - key_claims.akid == rw_api_key.id
               - key_claims.tenant == tenant_uuid
@@ -312,7 +312,7 @@
             client_secret: "{{ ro_api_key.key }}"
 
         - name: "{{ recipe_name }}: Check the CP refused the read-only key's mount."
-          shell: "grep -q 'CP REST error: status=201 error=read/write mount needs scope vdev:write' '{{ client_log }}'"
+          shell: "grep -q 'CP REST error: status=201 error=read/write mount needs scope vdev:mount' '{{ client_log }}'"
           args:
             executable: /bin/bash
           changed_when: false

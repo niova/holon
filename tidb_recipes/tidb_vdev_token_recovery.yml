@@ -9,7 +9,7 @@
 #
 #   1. Three NISDs validate tokens with the tenant's key. A 2-replica vdev puts
 #      chunk 0 on two of them; the third is the spare.
-#   2. A client (API key, [vdev:read,vdev:write]) writes to the vdev.
+#   2. A client (API key, [vdev:read,vdev:mount]) writes to the vdev.
 #   3. One replica's NISD is killed. The client asks the CP to move the chunk
 #      to the spare (POST /api/chunk/reassign), and the spare rebuilds it from
 #      the surviving replica.
