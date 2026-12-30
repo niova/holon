@@ -1,0 +1,510 @@
+- name: "tidb_identical_vdev_idempotency_validation"
+  hosts: localhost
+  connection: local
+
+  vars:
+    recipe_name: "tidb_identical_vdev_idempotency_validation"
+    api_base_url: "http://localhost:8081"
+    infra_payload: "{{ playbook_dir }}/../examples/e2e.json"
+    vdev_size_bytes: 8589934592
+    vdev_data_blk_cnt: 1
+
+  tasks:
+    - block:
+
+        # =====================================================
+        # 0. Validate application type & initialize state
+        # =====================================================
+
+        - name: "{{ recipe_name }}: Check if app_type is tidb."
+          debug:
+            msg: "app_type is: {{ app_type }}"
+          failed_when: app_type != "tidb"
+
+        - name: "{{ recipe_name }}: Initialize recipe state."
+          set_fact:
+            tidb_setup_attempted: false
+            idempotency_recipe_failed: false
+            idempotency_recipe_failure: {}
+            unnamed_vdev_json: >-
+              {{
+                {
+                  'size_bytes': vdev_size_bytes | int,
+                  'data_blk_cnt': vdev_data_blk_cnt | int
+                } | to_json
+              }}
+            named_vdev_a_name: "seq-vdev-a-{{ (recipe_params.raft_uuid | default('local'))[:8] }}"
+            named_vdev_b_name: "seq-vdev-b-{{ (recipe_params.raft_uuid | default('local'))[:8] }}"
+
+        - name: "{{ recipe_name }}: Build named VDEV JSON payloads."
+          set_fact:
+            named_vdev_a_json: >-
+              {{
+                {
+                  'name': named_vdev_a_name,
+                  'size_bytes': vdev_size_bytes | int,
+                  'data_blk_cnt': vdev_data_blk_cnt | int
+                } | to_json
+              }}
+            named_vdev_b_json: >-
+              {{
+                {
+                  'name': named_vdev_b_name,
+                  'size_bytes': vdev_size_bytes | int,
+                  'data_blk_cnt': vdev_data_blk_cnt | int
+                } | to_json
+              }}
+
+        # =====================================================
+        # 1. Start configured TiDB backend
+        # =====================================================
+
+        - name: "{{ recipe_name }}: Mark TiDB backend setup attempted."
+          set_fact:
+            tidb_setup_attempted: true
+
+        - name: "{{ recipe_name }}: Start configured TiDB backend."
+          set_fact:
+            setup_status: "{{ lookup('tidb_setup', 'docker_setup') }}"
+
+        - name: "{{ recipe_name }}: Wait for mdsvc-api to become ready."
+          uri:
+            url: "{{ api_base_url }}/swagger/"
+            method: GET
+            status_code: [200, 301, 302]
+          register: api_health
+          retries: 90
+          delay: 3
+          until: api_health.status in [200, 301, 302]
+
+        # =====================================================
+        # 2. Login and create infrastructure
+        # =====================================================
+
+        - name: "{{ recipe_name }}: Login to mdsvc-api."
+          set_fact:
+            login_result: >-
+              {{
+                lookup(
+                  'tidb_api',
+                  'login',
+                  base_url=api_base_url,
+                  username='admin',
+                  password='admin'
+                )
+              }}
+
+        - name: "{{ recipe_name }}: Store access token."
+          set_fact:
+            access_token: "{{ login_result.access_token }}"
+
+        - name: "{{ recipe_name }}: Create infrastructure."
+          set_fact:
+            infra_result: >-
+              {{
+                lookup(
+                  'tidb_api',
+                  'create_infra',
+                  base_url=api_base_url,
+                  token=access_token,
+                  file=infra_payload
+                )
+              }}
+
+        - name: "{{ recipe_name }}: Verify infrastructure creation."
+          assert:
+            that:
+              - infra_result.status_code | int in [200, 201]
+              - infra_result.status | int == 0
+            fail_msg: "Infrastructure creation failed: {{ infra_result.data | default({}) }}"
+
+        # =====================================================
+        # 3. Scenario A: Two identical-config VDEVs WITHOUT names
+        #
+        # A stateless client crashes after Create #1 commits. On restart with
+        # no local context, it fetches last_seq_no=1 and probes seq=1, getting
+        # the saved VDEV #1 reply. When it next attempts a 2nd identical unnamed
+        # create with no local sequence memory beyond CP's last_seq_no=1, CP
+        # sees the identical request hash at seq=1 and replays VDEV #1 again
+        # instead of creating a 2nd VDEV.
+        # =====================================================
+
+        - name: "{{ recipe_name }}: Register client for unnamed VDEV scenario."
+          uri:
+            url: "{{ api_base_url }}/api/clients"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ access_token }}"
+            return_content: true
+            status_code: 200
+          register: unnamed_client_reg
+
+        - name: "{{ recipe_name }}: Store unnamed client_id."
+          set_fact:
+            unnamed_client_id: "{{ unnamed_client_reg.json.payload.client_id }}"
+
+        - name: "{{ recipe_name }}: Verify fresh unnamed client starts at last_seq_no=0."
+          uri:
+            url: "{{ api_base_url }}/users/login"
+            method: POST
+            body_format: json
+            body:
+              username: "admin"
+              password: "admin"
+              client_id: "{{ unnamed_client_id }}"
+            return_content: true
+            status_code: 200
+          register: unnamed_login_0
+
+        - name: "{{ recipe_name }}: Assert unnamed client initial last_seq_no is 0."
+          assert:
+            that:
+              - unnamed_login_0.json.status | int == 0
+              - unnamed_login_0.json.payload.last_seq_no | int == 0
+
+        - name: "{{ recipe_name }}: Send unnamed VDEV create #1 at seq=1 (client dies before saving reply)."
+          uri:
+            url: "{{ api_base_url }}/api/vdev"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ unnamed_login_0.json.payload.access_token }}"
+              Content-Type: "application/json"
+              X-Client-Id: "{{ unnamed_client_id }}"
+              X-Seq-No: "1"
+            body: "{{ unnamed_vdev_json }}"
+            return_content: true
+            status_code: 200
+          register: unnamed_create_1
+
+        - name: "{{ recipe_name }}: Verify unnamed VDEV #1 committed and was not a replay."
+          assert:
+            that:
+              - unnamed_create_1.json.status | int == 0
+              - unnamed_create_1.json.payload.vdev_id | default('') | length > 0
+              - unnamed_create_1.x_idempotent_replay | default('') != 'true'
+            fail_msg: "Unexpected response on unnamed create #1: {{ unnamed_create_1 }}"
+
+        - name: "{{ recipe_name }}: Store unnamed VDEV #1 ID."
+          set_fact:
+            unnamed_vdev_1_id: "{{ unnamed_create_1.json.payload.vdev_id }}"
+
+        - name: "{{ recipe_name }}: Client restarts with no context and logs in with unnamed client_id."
+          uri:
+            url: "{{ api_base_url }}/users/login"
+            method: POST
+            body_format: json
+            body:
+              username: "admin"
+              password: "admin"
+              client_id: "{{ unnamed_client_id }}"
+            return_content: true
+            status_code: 200
+          register: unnamed_login_restart
+
+        - name: "{{ recipe_name }}: Assert CP reports last_seq_no=1 after restart."
+          assert:
+            that:
+              - unnamed_login_restart.json.status | int == 0
+              - unnamed_login_restart.json.payload.last_seq_no | int == 1
+
+        - name: "{{ recipe_name }}: Retry unnamed create #1 at last_seq_no=1 after restart."
+          uri:
+            url: "{{ api_base_url }}/api/vdev"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ unnamed_login_restart.json.payload.access_token }}"
+              Content-Type: "application/json"
+              X-Client-Id: "{{ unnamed_client_id }}"
+              X-Seq-No: "{{ unnamed_login_restart.json.payload.last_seq_no | string }}"
+            body: "{{ unnamed_vdev_json }}"
+            return_content: true
+            status_code: 200
+          register: unnamed_retry_1
+
+        - name: "{{ recipe_name }}: Verify CP replays saved VDEV #1 reply on restart retry."
+          assert:
+            that:
+              - unnamed_retry_1.json.status | int == 0
+              - unnamed_retry_1.x_idempotent_replay | default('') == 'true'
+              - unnamed_retry_1.json.payload.vdev_id == unnamed_vdev_1_id
+            fail_msg: "Expected idempotent replay of {{ unnamed_vdev_1_id }}, got: {{ unnamed_retry_1 }}"
+
+        - name: "{{ recipe_name }}: Stateless client queries last_seq_no before 2nd identical unnamed create."
+          uri:
+            url: "{{ api_base_url }}/api/clients/{{ unnamed_client_id }}"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ unnamed_login_restart.json.payload.access_token }}"
+            return_content: true
+            status_code: 200
+          register: unnamed_state_before_2nd
+
+        - name: "{{ recipe_name }}: Stateless client sends 2nd identical unnamed VDEV create at last_seq_no."
+          uri:
+            url: "{{ api_base_url }}/api/vdev"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ unnamed_login_restart.json.payload.access_token }}"
+              Content-Type: "application/json"
+              X-Client-Id: "{{ unnamed_client_id }}"
+              X-Seq-No: "{{ unnamed_state_before_2nd.json.payload.last_seq_no | string }}"
+            body: "{{ unnamed_vdev_json }}"
+            return_content: true
+            status_code: 200
+          register: unnamed_second_attempt
+
+        - name: "{{ recipe_name }}: Verify CP treats 2nd identical unnamed request as retry and does not create new VDEV."
+          assert:
+            that:
+              - unnamed_second_attempt.json.status | int == 0
+              - unnamed_second_attempt.x_idempotent_replay | default('') == 'true'
+              - unnamed_second_attempt.json.payload.vdev_id == unnamed_vdev_1_id
+            fail_msg: >-
+              Expected CP to replay first unnamed VDEV {{ unnamed_vdev_1_id }},
+              but got: {{ unnamed_second_attempt }}
+
+        - name: "{{ recipe_name }}: Verify unnamed client last_seq_no stayed at 1."
+          uri:
+            url: "{{ api_base_url }}/api/clients/{{ unnamed_client_id }}"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ unnamed_login_restart.json.payload.access_token }}"
+            return_content: true
+            status_code: 200
+          register: unnamed_state_after_2nd
+
+        - name: "{{ recipe_name }}: Assert unnamed client last_seq_no remained 1."
+          assert:
+            that:
+              - unnamed_state_after_2nd.json.status | int == 0
+              - unnamed_state_after_2nd.json.payload.last_seq_no | int == 1
+
+        # =====================================================
+        # 4. Scenario B: Two identical-config VDEVs WITH unique names
+        #
+        # Using the exact same stateless recovery protocol, unique VDEV names
+        # make the request body hashes distinct: VDEV A replays at seq=1 after
+        # restart, while VDEV B gets status 1103 (StatusSeqPayloadMismatch) with
+        # expected_seq=2 on the seq=1 probe, allowing the stateless client to
+        # advance to seq=2 and create a distinct 2nd VDEV.
+        # =====================================================
+
+        - name: "{{ recipe_name }}: Register client for unique-named VDEV scenario."
+          uri:
+            url: "{{ api_base_url }}/api/clients"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ access_token }}"
+            return_content: true
+            status_code: 200
+          register: named_client_reg
+
+        - name: "{{ recipe_name }}: Store named client_id."
+          set_fact:
+            named_client_id: "{{ named_client_reg.json.payload.client_id }}"
+
+        - name: "{{ recipe_name }}: Send named VDEV A create at seq=1 (client dies before saving reply)."
+          uri:
+            url: "{{ api_base_url }}/api/vdev"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ access_token }}"
+              Content-Type: "application/json"
+              X-Client-Id: "{{ named_client_id }}"
+              X-Seq-No: "1"
+            body: "{{ named_vdev_a_json }}"
+            return_content: true
+            status_code: 200
+          register: named_create_a
+
+        - name: "{{ recipe_name }}: Verify named VDEV A committed at seq=1."
+          assert:
+            that:
+              - named_create_a.json.status | int == 0
+              - named_create_a.json.payload.vdev_id | default('') | length > 0
+              - named_create_a.x_idempotent_replay | default('') != 'true'
+
+        - name: "{{ recipe_name }}: Store named VDEV A ID."
+          set_fact:
+            named_vdev_a_id: "{{ named_create_a.json.payload.vdev_id }}"
+
+        - name: "{{ recipe_name }}: Client restarts with no context and logs in with named client_id."
+          uri:
+            url: "{{ api_base_url }}/users/login"
+            method: POST
+            body_format: json
+            body:
+              username: "admin"
+              password: "admin"
+              client_id: "{{ named_client_id }}"
+            return_content: true
+            status_code: 200
+          register: named_login_restart
+
+        - name: "{{ recipe_name }}: Retry named VDEV A at last_seq_no=1 after restart."
+          uri:
+            url: "{{ api_base_url }}/api/vdev"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ named_login_restart.json.payload.access_token }}"
+              Content-Type: "application/json"
+              X-Client-Id: "{{ named_client_id }}"
+              X-Seq-No: "{{ named_login_restart.json.payload.last_seq_no | string }}"
+            body: "{{ named_vdev_a_json }}"
+            return_content: true
+            status_code: 200
+          register: named_retry_a
+
+        - name: "{{ recipe_name }}: Verify CP replays named VDEV A at seq=1."
+          assert:
+            that:
+              - named_retry_a.json.status | int == 0
+              - named_retry_a.x_idempotent_replay | default('') == 'true'
+              - named_retry_a.json.payload.vdev_id == named_vdev_a_id
+
+        - name: "{{ recipe_name }}: Stateless client probes named VDEV B (same config, unique name) at last_seq_no=1."
+          uri:
+            url: "{{ api_base_url }}/api/vdev"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ named_login_restart.json.payload.access_token }}"
+              Content-Type: "application/json"
+              X-Client-Id: "{{ named_client_id }}"
+              X-Seq-No: "{{ named_login_restart.json.payload.last_seq_no | string }}"
+            body: "{{ named_vdev_b_json }}"
+            return_content: true
+            status_code: 200
+          register: named_probe_b
+
+        - name: "{{ recipe_name }}: Verify seq=1 probe for VDEV B returns 1103 (StatusSeqPayloadMismatch) with expected_seq=2."
+          assert:
+            that:
+              - named_probe_b.json.status | int == 1103
+              - named_probe_b.json.payload.expected_seq | int == 2
+              - named_probe_b.x_idempotent_replay | default('') != 'true'
+            fail_msg: >-
+              Expected StatusSeqPayloadMismatch (1103) with expected_seq=2 on
+              unique-named VDEV B probe, got: {{ named_probe_b }}
+
+        - name: "{{ recipe_name }}: Send named VDEV B at expected_seq=2."
+          uri:
+            url: "{{ api_base_url }}/api/vdev"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ named_login_restart.json.payload.access_token }}"
+              Content-Type: "application/json"
+              X-Client-Id: "{{ named_client_id }}"
+              X-Seq-No: "{{ named_probe_b.json.payload.expected_seq | string }}"
+            body: "{{ named_vdev_b_json }}"
+            return_content: true
+            status_code: 200
+          register: named_create_b
+
+        - name: "{{ recipe_name }}: Verify named VDEV B created a distinct 2nd VDEV."
+          assert:
+            that:
+              - named_create_b.json.status | int == 0
+              - named_create_b.x_idempotent_replay | default('') != 'true'
+              - named_create_b.json.payload.vdev_id | default('') | length > 0
+              - named_create_b.json.payload.vdev_id != named_vdev_a_id
+            fail_msg: "Named VDEV B did not create a distinct VDEV: {{ named_create_b }}"
+
+        - name: "{{ recipe_name }}: Store named VDEV B ID."
+          set_fact:
+            named_vdev_b_id: "{{ named_create_b.json.payload.vdev_id }}"
+
+        - name: "{{ recipe_name }}: Verify named client last_seq_no advanced to 2."
+          uri:
+            url: "{{ api_base_url }}/api/clients/{{ named_client_id }}"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ named_login_restart.json.payload.access_token }}"
+            return_content: true
+            status_code: 200
+          register: named_state_after_b
+
+        - name: "{{ recipe_name }}: Assert named client last_seq_no is 2."
+          assert:
+            that:
+              - named_state_after_b.json.status | int == 0
+              - named_state_after_b.json.payload.last_seq_no | int == 2
+
+        - name: "{{ recipe_name }}: Fetch both named VDEVs from CP."
+          set_fact:
+            fetched_vdev_a: >-
+              {{
+                lookup(
+                  'tidb_api',
+                  'get_vdev',
+                  base_url=api_base_url,
+                  token=access_token,
+                  params={'id': named_vdev_a_id}
+                )
+              }}
+            fetched_vdev_b: >-
+              {{
+                lookup(
+                  'tidb_api',
+                  'get_vdev',
+                  base_url=api_base_url,
+                  token=access_token,
+                  params={'id': named_vdev_b_id}
+                )
+              }}
+
+        - name: "{{ recipe_name }}: Assert both named VDEVs exist with identical config and distinct names."
+          assert:
+            that:
+              - fetched_vdev_a.data.payload.id == named_vdev_a_id
+              - fetched_vdev_a.data.payload.name == named_vdev_a_name
+              - fetched_vdev_a.data.payload.size | int == vdev_size_bytes | int
+              - fetched_vdev_a.data.payload.data_blk_cnt | int == vdev_data_blk_cnt | int
+              - fetched_vdev_b.data.payload.id == named_vdev_b_id
+              - fetched_vdev_b.data.payload.name == named_vdev_b_name
+              - fetched_vdev_b.data.payload.size | int == vdev_size_bytes | int
+              - fetched_vdev_b.data.payload.data_blk_cnt | int == vdev_data_blk_cnt | int
+
+        - name: "{{ recipe_name }}: Identical VDEV idempotency validation passed."
+          debug:
+            msg:
+              - "Unnamed VDEV #1 (replayed on 2nd unnamed create): {{ unnamed_vdev_1_id }}"
+              - "Named VDEV A ({{ named_vdev_a_name }}): {{ named_vdev_a_id }}"
+              - "Named VDEV B ({{ named_vdev_b_name }}): {{ named_vdev_b_id }}"
+              - "Identical VDEV idempotency validation passed."
+
+      rescue:
+
+        - name: "{{ recipe_name }}: Print failure context."
+          debug:
+            msg:
+              - "TiDB identical VDEV idempotency validation failed."
+              - >-
+                Failure: {{
+                  ansible_failed_result.msg
+                  | default(ansible_failed_result)
+                }}
+
+        - name: "{{ recipe_name }}: Mark recipe failed."
+          set_fact:
+            idempotency_recipe_failed: true
+            idempotency_recipe_failure: "{{ ansible_failed_result }}"
+            terminate_recipe: true
+
+      always:
+
+        - name: "{{ recipe_name }}: Tear down configured TiDB backend."
+          set_fact:
+            teardown_status: "{{ lookup('tidb_setup', 'docker_teardown') }}"
+          when:
+            tidb_setup_attempted | default(false) | bool
+          ignore_errors: true
+
+        - name: "{{ recipe_name }}: Fail recipe after cleanup if validation failed."
+          fail:
+            msg: >-
+              TiDB identical VDEV idempotency validation failed: {{
+                idempotency_recipe_failure.msg
+                | default('See previous task output for failure context.')
+              }}
+          when:
+            idempotency_recipe_failed | default(false) | bool
