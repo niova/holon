@@ -58,6 +58,14 @@ cp_login(){
   [[ -n "$CP_TOKEN" ]] || die "login response has no access_token"
 }
 
+# Prints a new CP client id, or nothing if the CP does not sequence writes.
+cp_register_client(){
+  local response
+  response="$(timeout "${OP_TIMEOUT}s" curl --max-time "$OP_TIMEOUT" --silent --show-error -X POST -H "Authorization: Bearer $CP_TOKEN" -w '\n%{http_code}' "$MDSVC_API_URL/api/clients")" || die "client registration failed" >&2
+  [[ "${response##*$'\n'}" != 404 ]] || return 0
+  printf %s "${response%$'\n'*}" | json_field client_id || die "registration response has no client_id: $response" >&2
+}
+
 cp_lookup(){
   timeout "${OP_TIMEOUT}s" curl --max-time "$OP_TIMEOUT" --fail --silent --show-error \
     -H "Authorization: Bearer $CP_TOKEN" --get --data-urlencode "vdev_id=$VDEV_UUID" \
@@ -183,9 +191,10 @@ fio_snapshot_verify(){
 region_hash(){ timeout "${FIO_TIMEOUT}s" sudo dd if="$1" bs=4M skip=256 count=32 iflag=direct status=none | sha256sum | awk '{print $1}'; }
 
 mount_snapshot(){
-  local before="$ITER_DIR/ublk-before.txt" after="$ITER_DIR/ublk-after.txt" new deadline uuid
+  local before="$ITER_DIR/ublk-before.txt" after="$ITER_DIR/ublk-after.txt" new deadline uuid cp_client_id
   list_ublk | sort >"$before"; uuid="$(python3 -c 'import uuid; print(uuid.uuid4())')"
-  setsid sudo -E "$NIOVA_UBLK" -t cp -v "$VDEV_UUID" -u "$uuid" -k "snapshot_name=$SNAPSHOT_NAME" -q 128 -b 1048576 >"$ITER_DIR/snapshot-ro-mount.log" 2>&1 & RO_PID=$!
+  cp_client_id="$(cp_register_client)"
+  NIOVA_BLOCK_CP_CLIENT_ID="$cp_client_id" setsid sudo -E "$NIOVA_UBLK" -t cp -v "$VDEV_UUID" -u "$uuid" -k "snapshot_name=$SNAPSHOT_NAME" -q 128 -b 1048576 >"$ITER_DIR/snapshot-ro-mount.log" 2>&1 & RO_PID=$!
   deadline=$((SECONDS+UBLK_TIMEOUT))
   while ((SECONDS<deadline)); do
     list_ublk | sort >"$after"; new="$(comm -13 "$before" "$after" | sed '/^$/d')"

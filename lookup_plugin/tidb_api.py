@@ -7,6 +7,7 @@ import requests
 import subprocess
 from datetime import datetime
 from collections import defaultdict
+from cp_client import register_cp_client
 
 def compute_expected_allocations(nisd_resources, replica_count, vdev_size):
     if replica_count <= 0 or vdev_size <= 0:
@@ -701,6 +702,14 @@ class LookupModule(LookupBase):
             token=token,
             extra_headers=kwargs.get("headers"),
         )
+
+        # The CP sequences writes per client. Each lookup is a client of its
+        # own, so its only write is seq 1.
+        if method != "GET" and "X-Client-Id" not in headers:
+            client_id = register_cp_client(base_url, token, timeout)
+            if client_id:
+                headers["X-Client-Id"] = client_id
+                headers["X-Seq-No"] = "1"
 
         api_params = {
             "method": method,

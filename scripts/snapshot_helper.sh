@@ -270,6 +270,26 @@ PY
     [[ -n "${CP_TOKEN}" ]] || fail "login response did not contain access_token"
 }
 
+# Register a CP client owned by the logged-in user and print its id. Prints
+# nothing if the CP has no /api/clients, i.e. it does not sequence writes.
+cp_register_client()
+{
+    local response
+
+    response="$(
+        curl --silent --show-error \
+            -X POST \
+            -H "Authorization: Bearer ${CP_TOKEN}" \
+            -w '\n%{http_code}' \
+            "${MDSVC_API_URL}/api/clients"
+    )" || fail "failed to register a client with mdsvc API at ${MDSVC_API_URL}"
+
+    [[ "${response##*$'\n'}" != 404 ]] || return 0
+
+    printf '%s' "${response%$'\n'*}" | json_get_field client_id ||
+        fail "client registration response did not contain client_id: ${response}"
+}
+
 cp_get_snapshot()
 {
     local snapshot_name="$1"
@@ -368,7 +388,7 @@ start_snapshot_mount()
 {
     local snapshot_name="$1"
     local tag="${2:-${snapshot_name}}"
-    local ro_client_uuid before_file after_file deadline new_devices
+    local ro_client_uuid cp_client_id before_file after_file deadline new_devices
 
     : "${NIOVA_UBLK:?NIOVA_UBLK is required for snapshot mount}"
     require_command "${NIOVA_UBLK}"
@@ -376,13 +396,14 @@ start_snapshot_mount()
     stop_snapshot_mount
 
     ro_client_uuid="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+    cp_client_id="$(cp_register_client)"
     before_file="${TEST_LOGDIR}/${tag}-ublk-before.txt"
     after_file="${TEST_LOGDIR}/${tag}-ublk-after.txt"
 
     list_ublk_devices | sort > "${before_file}"
     log "Mounting snapshot '${snapshot_name}' read-only"
 
-    setsid sudo -E "${NIOVA_UBLK}" \
+    NIOVA_BLOCK_CP_CLIENT_ID="${cp_client_id}" setsid sudo -E "${NIOVA_UBLK}" \
         -t cp \
         -v "${VDEV_UUID}" \
         -u "${ro_client_uuid}" \

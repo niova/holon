@@ -13,6 +13,7 @@ from func_timeout import func_timeout, FunctionTimedOut
 import time as time_global
 import logging
 from constants import NIOVA_BIN_DIR
+from cp_client import register_cp_client_as
 
 def initialize_logger(log_file):
 
@@ -50,6 +51,15 @@ def set_nisd_environ_variables(minio_config_path):
     print("NIOVA_BLOCK_AWS_URL =", os.environ["NIOVA_BLOCK_AWS_URL"])
     print("NIOVA_BLOCK_AWS_OPTS =", os.environ["NIOVA_BLOCK_AWS_OPTS"])
     print("NIOVA_BLOCK_AWS_AUTH =", os.environ["NIOVA_BLOCK_AWS_AUTH"])
+
+def set_cp_client_id(cluster_params, username, secret):
+    # The client can't mount or write through the CP without a registered id.
+    # Register one per launch: two running clients must not share an id.
+    client_id = register_cp_client_as(
+        cluster_params.get("api_base_url", "http://localhost:8081"),
+        username, secret)
+    if client_id:
+        os.environ["NIOVA_BLOCK_CP_CLIENT_ID"] = client_id
 
 def run_nisd_command(cluster_params, input_values):
     base_dir = cluster_params['base_dir']
@@ -332,6 +342,9 @@ def run_niova_ublk(cluster_params, input_values):
         # os.environ["NIOVA_BLOCK_AUTH_ENABLED"] = "1"
         os.environ["NIOVA_BLOCK_CP_AUTH_USERNAME"] = input_values['user_name']
         os.environ["NIOVA_BLOCK_CP_AUTH_SECRET"] = input_values['user_secret']
+        if cp_mode == 1 and app_name == "tidb":
+            set_cp_client_id(cluster_params, input_values['user_name'],
+                             input_values['user_secret'])
 
     if cp_mode == 1:
         if snapshot_name:
@@ -929,6 +942,9 @@ def start_niova_block_test(cluster_params, input_values):
         os.environ["NIOVA_BLOCK_AUTH_ENABLED"] = "1"
         os.environ["NIOVA_BLOCK_CP_AUTH_USERNAME"] = input_values['auth_username']
         os.environ["NIOVA_BLOCK_CP_AUTH_SECRET"] = input_values['auth_secret']
+        if cp_mode == 1 and app_name == "tidb":
+            set_cp_client_id(cluster_params, input_values['auth_username'],
+                             input_values['auth_secret'])
 
     if read_operation_ratio_percentage == '0':
         # prepare path for log file.
